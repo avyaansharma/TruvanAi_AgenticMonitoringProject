@@ -217,7 +217,7 @@ def run_crawler_agent(
                             parts = key.split("/")
                             if len(parts) < 3:
                                 continue
-                            wkey = parts[1]
+                            wkey = parts[1].strip().lower()
                             listed += 1
                             s3_uris_by_wkey[wkey].append(f"s3://{bucket}/{key}")
                             if "/otel_traces/" not in key:

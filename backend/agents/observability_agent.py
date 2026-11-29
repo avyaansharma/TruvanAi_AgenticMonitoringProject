@@ -570,7 +570,7 @@ def run_observability_agent(
                                     summaries_cached_count += 1
                                 continue
                             parts = key.split("/")
-                            wkey = parts[1] if len(parts) >= 3 else ""
+                            wkey = parts[1].strip().lower() if len(parts) >= 3 else ""
                             trace_targets.append((wkey, key, etag_token))
 
                 if trace_targets:
@@ -600,7 +600,7 @@ def run_observability_agent(
                                 )
                             body = raw_bytes.decode("utf-8")
                             return wkey, key, etag_token, json.loads(body), None
-                        except (ClientError, json.JSONDecodeError, UnicodeDecodeError) as obj_exc:
+                        except (ClientError, json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as obj_exc:
                             return wkey, key, etag_token, None, f"Skipped unreadable OTel trace {key}: {obj_exc}"
                         finally:
                             otel_context.detach(token)
@@ -634,7 +634,7 @@ def run_observability_agent(
                 for page in paginator.paginate(logGroupNamePrefix="/truvanai/ai/"):
                     for lg in page.get("logGroups", []):
                         lg_name = str(lg.get("logGroupName", ""))
-                        wkey = lg_name.removeprefix("/truvanai/ai/").strip("/")
+                        wkey = lg_name.removeprefix("/truvanai/ai/").strip("/").lower()
                         cw_groups_scanned += 1
                         cw_streams_by_wkey[wkey] = f"{lg_name}/runtime-events"
                         cw_targets.append((lg_name, wkey))

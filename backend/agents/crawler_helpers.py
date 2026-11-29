@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+import fnmatch
 import hashlib
+import io
 import json
 import logging
 import re
 from typing import Any, Dict, List, Tuple
+import urllib.request
 import uuid
+import zipfile
 
 import boto3
 from botocore.config import Config as BotoConfig
@@ -44,6 +48,19 @@ _LAMBDA_AI_ENV_KEY_PREFIXES = (
     "PINECONE_",
     "VECTOR_",
     "SAGEMAKER_",
+    "MODEL_NAME",
+    "LLM_",
+    "AI_MODEL",
+    "HF_TOKEN",
+    "HUGGINGFACE_",
+    "COHERE_",
+    "MISTRAL_",
+    "GROQ_",
+    "AZURE_OPENAI_",
+    "TOGETHER_",
+    "PERPLEXITY_",
+    "VLLM_",
+    "OLLAMA_",
 )
 _LAMBDA_AI_KEYWORDS = (
     "bedrock",
@@ -78,6 +95,14 @@ _AI_IAM_ACTION_PREFIXES = (
     "bedrock:*",
     "sagemaker:invokeendpoint",
     "bedrock-agentcore:",
+    "comprehend:",
+    "rekognition:",
+    "textract:",
+    "translate:",
+    "polly:",
+    "transcribe:",
+    "lex:",
+    "kendra:",
 )
 _LLM_EGRESS_DOMAINS = (
     "api.openai.com",
@@ -196,7 +221,13 @@ def _build_aws_clients(
 
 def _extract_tools_from_evidence(ev: Dict[str, Any]) -> List[str]:
     manifest = ev.get("manifest", {}) or {}
-    tools = list(manifest.get("tools_connected") or [])
+    raw_tools = manifest.get("tools_connected")
+    if isinstance(raw_tools, str):
+        tools = [t.strip() for t in raw_tools.split(",") if t.strip()]
+    elif isinstance(raw_tools, list):
+        tools = [str(t).strip() for t in raw_tools if str(t).strip()]
+    else:
+        tools = []
     if tools:
         return tools
     openapi = ev.get("tools_openapi")
@@ -272,6 +303,19 @@ def _extract_ai_actions_from_policy_doc(doc: Any) -> List[str]:
     stmts = doc.get("Statement") or []
     if isinstance(stmts, dict):
         stmts = [stmts]
+
+    deny_patterns: List[str] = []
+    for st in stmts:
+        if not isinstance(st, dict) or str(st.get("Effect", "")).lower() != "deny":
+            continue
+        res = st.get("Resource", "*")
+        res_list = [res] if isinstance(res, str) else list(res or [])
+        if any(str(r) == "*" or "*" in str(r) for r in res_list):
+            d_actions = st.get("Action") or []
+            if isinstance(d_actions, str):
+                d_actions = [d_actions]
+            deny_patterns.extend(str(a).lower() for a in d_actions)
+
     found: List[str] = []
     for st in stmts:
         if not isinstance(st, dict) or str(st.get("Effect", "")).lower() != "allow":
@@ -282,6 +326,8 @@ def _extract_ai_actions_from_policy_doc(doc: Any) -> List[str]:
         for act in actions:
             act_l = str(act).lower()
             if act_l == "*":
+                continue
+            if any(fnmatch.fnmatch(act_l, dp) or fnmatch.fnmatch(dp, act_l) for dp in deny_patterns):
                 continue
             if any(
                 act_l.startswith(pref) or pref.startswith(act_l.rstrip("*"))
@@ -313,18 +359,148 @@ def _inspect_lambda_for_ai(
                 markers.append(f"layer:{kw}")
                 break
 
-    combined = f"{fn_name} {desc}".lower()
-    for kw in _LAMBDA_AI_KEYWORDS:
-        if kw in combined:
-            markers.append(f"metadata:{kw}")
-            break
-
     role_arn = str(fn.get("Role") or "")
     if ai_role_actions and role_arn in ai_role_actions:
         for act in ai_role_actions[role_arn][:3]:
             markers.append(f"iam_role:{act}")
 
     return bool(markers), sorted(set(markers))
+
+
+_LAYER_AI_PACKAGES = (
+    "openai/",
+    "langchain/",
+    "langgraph/",
+    "anthropic/",
+    "google/genai/",
+    "crewai/",
+    "autogen/",
+    "vllm/",
+    "litellm/",
+    "bedrock",
+)
+
+_CODE_AI_SIGNALS = (
+    "bedrock-runtime",
+    "bedrock-agent-runtime",
+    "sagemaker-runtime",
+    "from openai",
+    "import openai",
+    "from anthropic",
+    "import anthropic",
+    "langchain",
+    "langgraph",
+    "google.genai",
+    "litellm",
+)
+
+
+def _download_zip_bytes(url: str, timeout: float = 5.0) -> bytes:
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _inspect_lambda_layer_zip(lam: Any, layer_arn: str) -> List[str]:
+    """Download a Lambda layer zip (<=5MB) and scan entry paths for AI SDK packages."""
+    if not hasattr(lam, "get_layer_version_by_arn"):
+        return []
+    try:
+        resp = lam.get_layer_version_by_arn(Arn=layer_arn)
+        content = resp.get("Content") or {}
+        if int(content.get("CodeSize") or 0) > 5_000_000:
+            return []
+        loc = content.get("Location")
+        if not loc:
+            return []
+        zbytes = _download_zip_bytes(str(loc))
+        found: List[str] = []
+        with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+            names = [n.lower() for n in zf.namelist()]
+        for pkg in _LAYER_AI_PACKAGES:
+            if any(pkg in n for n in names):
+                found.append(f"layer_pkg:{pkg.rstrip('/')}")
+        return sorted(set(found))
+    except Exception as exc:
+        logger.debug("Lambda layer zip inspection skipped for %s: %s", layer_arn, exc)
+        return []
+
+
+def _inspect_lambda_code_zip(lam: Any, fn_name: str) -> List[str]:
+    """Download a small Lambda deployment package (<=512KB) and scan source files for AI SDK calls."""
+    if not hasattr(lam, "get_function"):
+        return []
+    try:
+        resp = lam.get_function(FunctionName=fn_name)
+        cfg = resp.get("Configuration") or {}
+        if int(cfg.get("CodeSize") or 0) > 512_000:
+            return []
+        loc = (resp.get("Code") or {}).get("Location")
+        if not loc:
+            return []
+        zbytes = _download_zip_bytes(str(loc))
+        total_read = 0
+        found: List[str] = []
+        with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+            for info in zf.infolist():
+                if info.file_size <= 0 or total_read >= 200_000:
+                    continue
+                if not info.filename.lower().endswith((".py", ".js", ".ts", ".mjs")):
+                    continue
+                raw = zf.read(info.filename)[: 200_000 - total_read]
+                total_read += len(raw)
+                text_l = raw.decode("utf-8", errors="ignore").lower()
+                for sig in _CODE_AI_SIGNALS:
+                    if sig in text_l:
+                        found.append(f"code:{sig}")
+        return sorted(set(found))
+    except Exception as exc:
+        logger.debug("Lambda code zip inspection skipped for %s: %s", fn_name, exc)
+        return []
+
+
+def _asl_has_agent_loop(defn_str: str) -> bool:
+    """Return True if an ASL Step Functions definition invokes an agent or has a Choice/state cycle."""
+    if "bedrock:invokeagent" in defn_str.lower():
+        return True
+    try:
+        asl = json.loads(defn_str)
+    except Exception:
+        return False
+    states = asl.get("States") if isinstance(asl, dict) else None
+    if not isinstance(states, dict):
+        return False
+    adj: Dict[str, List[str]] = {}
+    for sname, sdef in states.items():
+        if not isinstance(sdef, dict):
+            continue
+        targets: List[str] = []
+        if sdef.get("Next"):
+            targets.append(str(sdef["Next"]))
+        if sdef.get("Default"):
+            targets.append(str(sdef["Default"]))
+        for ch in sdef.get("Choices") or []:
+            if isinstance(ch, dict) and ch.get("Next"):
+                targets.append(str(ch["Next"]))
+        adj[sname] = targets
+
+    # Cycle detection via DFS
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _has_cycle(node: str) -> bool:
+        if node in visiting:
+            return True
+        if node in visited:
+            return False
+        visiting.add(node)
+        for nxt in adj.get(node, []):
+            if _has_cycle(nxt):
+                return True
+        visiting.remove(node)
+        visited.add(node)
+        return False
+
+    return any(_has_cycle(s) for s in states)
 
 
 def _upsert_ai_registry(db: Session, record_data: Dict[str, Any]) -> None:
@@ -994,11 +1170,25 @@ def collect_live_aws_probes(
                     break
             probe_ok["lambda"] = True
             counts["lambda_functions"] = len(fns)
+            layer_ai_cache: Dict[str, List[str]] = {}
             for fn in fns:
                 is_ai, markers = _inspect_lambda_for_ai(fn, ai_role_actions=ai_role_actions)
+                fn_name = str(fn.get("FunctionName", "lambda-ai"))
+                for layer in fn.get("Layers") or []:
+                    l_arn = str(layer.get("Arn") or "")
+                    if not l_arn:
+                        continue
+                    if l_arn not in layer_ai_cache:
+                        layer_ai_cache[l_arn] = _inspect_lambda_layer_zip(lam, l_arn)
+                    if layer_ai_cache[l_arn]:
+                        markers = sorted(set(markers) | set(layer_ai_cache[l_arn]))
+                if not markers:
+                    code_markers = _inspect_lambda_code_zip(lam, fn_name)
+                    if code_markers:
+                        markers = sorted(set(markers) | set(code_markers))
+                is_ai = bool(markers)
                 if is_ai:
                     counts["lambda_ai_detected"] += 1
-                    fn_name = str(fn.get("FunctionName", "lambda-ai"))
                     fn_arn = str(fn.get("FunctionArn", ""))
                     if fn_arn:
                         discovered_ai_lambda_arns.add(fn_arn)
@@ -1006,9 +1196,12 @@ def collect_live_aws_probes(
                     if role_arn:
                         claimed_role_arns.add(role_arn)
                     wkey = f"live-lambda-{fn_name.lower()}"
+                    meta_text = f"{fn_name} {fn.get('Description', '')}".lower()
                     is_agentic_marker = any(
-                        tok in m for m in markers for tok in _LAMBDA_AGENT_MARKER_TOKENS
-                    )
+                        tok in m.lower()
+                        for m in markers
+                        for tok in (*_LAMBDA_AGENT_MARKER_TOKENS, "langchain")
+                    ) or any(tok in meta_text for tok in _LAMBDA_AGENT_MARKER_TOKENS)
                     has_iam_ai = any(m.startswith("iam_role:") for m in markers)
                     live_entries[wkey] = {
                         "workload_key": wkey,
@@ -1097,9 +1290,32 @@ def collect_live_aws_probes(
                             skey = str(sec_item.get("name") or "").upper()
                             if any(skey.startswith(pref) or skey == pref for pref in _LAMBDA_AI_ENV_KEY_PREFIXES):
                                 ecs_markers.append(f"secret_key:{skey}")
+                        cmd_parts = list(cdef.get("entryPoint") or []) + list(cdef.get("command") or [])
+                        cmd_str = " ".join(str(p) for p in cmd_parts).lower()
+                        if cmd_str:
+                            for tok in (
+                                "langgraph",
+                                "langchain",
+                                "crewai",
+                                "autogen",
+                                "vllm",
+                                "ollama",
+                                "litellm",
+                                "strands",
+                                "openai",
+                                "anthropic",
+                                "bedrock",
+                            ):
+                                if tok in cmd_str:
+                                    ecs_markers.append(f"cmd:{tok}")
                     if ecs_markers:
                         counts["ecs_ai_tasks"] += 1
                         wkey = f"live-ecs-{_slugify_key(fam)}"
+                        is_ecs_agent = any(
+                            tok in m.lower()
+                            for m in ecs_markers
+                            for tok in ("langchain", "langgraph", "agent", "crewai", "autogen", "strands")
+                        )
                         live_entries[wkey] = {
                             "workload_key": wkey,
                             "discovery_source": "ecs_task_def",
@@ -1118,7 +1334,7 @@ def collect_live_aws_probes(
                                 "aws_resource_arns": [td_arn],
                                 "runtime_framework": "aws-ecs",
                                 "orchestration_pattern": "agent_loop"
-                                if any("langchain" in m or "agent" in m for m in ecs_markers)
+                                if is_ecs_agent
                                 else "single_shot_llm",
                                 "iam_permission_scope": "read_write" if t_role in ai_role_actions else "read_only",
                                 "impact_assessment_status": "not_started",
@@ -1193,7 +1409,9 @@ def collect_live_aws_probes(
                                 "aws_service": "stepfunctions",
                                 "aws_resource_arns": [sm_arn],
                                 "runtime_framework": "aws-step-functions",
-                                "orchestration_pattern": "step_functions_agent_workflow",
+                                "orchestration_pattern": "step_functions_agent_workflow"
+                                if _asl_has_agent_loop(defn_str)
+                                else "single_shot_llm",
                                 "iam_permission_scope": "read_write",
                                 "impact_assessment_status": "not_started",
                                 "monitoring_enabled": True,
@@ -1334,31 +1552,34 @@ def collect_live_aws_probes(
             for page in lg_pag.paginate():
                 for lg in page.get("logGroups", []) or []:
                     all_lgs.append(str(lg.get("logGroupName") or ""))
-                if len(all_lgs) >= 100:
+                if len(all_lgs) >= 1000:
                     break
             if "/aws/bedrock/modelinvocations" in all_lgs:
                 bedrock_log_groups.add("/aws/bedrock/modelinvocations")
 
-            def _sample_recent_log_messages(lg_name: str, limit: int = 25) -> List[str]:
+            def _sample_recent_log_messages(
+                lg_name: str, limit: int = 25, max_streams: int = 5
+            ) -> List[str]:
                 msgs: List[str] = []
                 if hasattr(logs_client, "describe_log_streams") and hasattr(logs_client, "get_log_events"):
                     st_resp = logs_client.describe_log_streams(
                         logGroupName=lg_name,
                         orderBy="LastEventTime",
                         descending=True,
-                        limit=1,
+                        limit=max_streams,
                     )
                     streams = st_resp.get("logStreams", []) or []
-                    if streams:
-                        sname = streams[0].get("logStreamName")
-                        if sname:
-                            ev_r = logs_client.get_log_events(
-                                logGroupName=lg_name,
-                                logStreamName=sname,
-                                limit=limit,
-                                startFromHead=False,
-                            )
-                            msgs = [str(e.get("message") or "") for e in ev_r.get("events", []) or []]
+                    for st in streams[:max_streams]:
+                        sname = st.get("logStreamName")
+                        if not sname:
+                            continue
+                        ev_r = logs_client.get_log_events(
+                            logGroupName=lg_name,
+                            logStreamName=sname,
+                            limit=limit,
+                            startFromHead=False,
+                        )
+                        msgs.extend(str(e.get("message") or "") for e in ev_r.get("events", []) or [])
                 if not msgs and hasattr(logs_client, "filter_log_events"):
                     f_r = logs_client.filter_log_events(logGroupName=lg_name, limit=limit)
                     msgs = [str(e.get("message") or "") for e in f_r.get("events", []) or []]
@@ -1441,10 +1662,22 @@ def collect_live_aws_probes(
                 if is_egress_lg:
                     domains_hit: set[str] = set()
                     for m in msgs:
-                        m_l = m.lower()
-                        for dom in _LLM_EGRESS_DOMAINS:
-                            if dom in m_l:
-                                domains_hit.add(dom)
+                        qname = ""
+                        try:
+                            parsed_m = json.loads(m)
+                            if isinstance(parsed_m, dict) and parsed_m.get("query_name"):
+                                qname = str(parsed_m["query_name"]).strip().rstrip(".").lower()
+                        except Exception:
+                            qname = ""
+                        if qname:
+                            for dom in _LLM_EGRESS_DOMAINS:
+                                if qname == dom:
+                                    domains_hit.add(dom)
+                        else:
+                            m_l = m.lower()
+                            for dom in _LLM_EGRESS_DOMAINS:
+                                if re.search(rf"(?<![a-z0-9.-]){re.escape(dom)}(?![a-z0-9.-])", m_l):
+                                    domains_hit.add(dom)
                     for dom in sorted(domains_hit):
                         counts["network_llm_egress"] += 1
                         wkey = f"shadow-egress-{_slugify_key(dom)}"
