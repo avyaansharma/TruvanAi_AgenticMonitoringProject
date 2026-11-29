@@ -307,10 +307,10 @@ def test_wsd_frontend_badges_drawer_and_csv_have_honest_labels_and_columns():
         "Risk Tier (Suggested)",
         "Risk Tier (Confirmed)",
         "Attested By",
-        "Assessment Basis",
-        "Automated evidence signal — not legal advice",
     ):
         assert col in registry_src, f"Missing CSV export column/value: {col}"
+    assert "Assessment Basis" not in registry_src
+    assert "Automated evidence signal — not legal advice" not in registry_src
 
     # types.ts & api.ts
     for field in (
