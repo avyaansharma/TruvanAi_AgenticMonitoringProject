@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import logging
+from pathlib import Path
 import time
 import zipfile
 from typing import Any, Dict, List
@@ -29,6 +31,39 @@ SHADOW_CW_LOG_GROUPS = [
     "/aws/route53/resolver-query-logs-demo",
     "/app/shadow-rag-assistant",
 ]
+
+HARD_MODE_PLAIN_ROLE = "truvanai-demo-plain-lambda-role"
+HARD_MODE_IAM_ROLES = {
+    "bedrock-readonly-auditor": "BedrockReadOnlyAudit",
+    "truvanai-demo-bedrock-denied-role": "AllowThenDenyBedrock",
+}
+HARD_MODE_PLAIN_LAMBDAS = ["svc-001", "svc-002", "svc-003", "svc-004"]
+HARD_MODE_NAME_TRAP_LAMBDA = "openai-cost-report-exporter"
+HARD_MODE_ECS_DECOY_FAMILY = "ai-docs-site"
+HARD_MODE_CW_DECOY_LOG_GROUP = "/app/chatbot-faq-content"
+HARD_MODE_DNS_LOOKALIKES = [
+    "openai.com.",
+    "docs.anthropic.com.",
+    "api.openai.com.corp.example.",
+]
+HARD_MODE_BENIGN_DOMAINS = [
+    "github.com.",
+    "s3.amazonaws.com.",
+    "pypi.org.",
+    "registry.npmjs.org.",
+    "cdn.jsdelivr.net.",
+    "sts.ap-southeast-2.amazonaws.com.",
+    "logs.ap-southeast-2.amazonaws.com.",
+    "slack.com.",
+    "datadoghq.com.",
+    "docker.io.",
+]
+
+
+def demo_tags(as_kv_list: bool = True) -> Any:
+    if as_kv_list:
+        return [{"Key": "ManagedBy", "Value": "TruvanAI-Demo"}]
+    return {"ManagedBy": "TruvanAI-Demo"}
 
 
 def _make_stub_lambda_zip() -> bytes:
@@ -70,6 +105,104 @@ def _ensure_cw_log_group_and_events(
             logEvents=events,
         )
     return len(events)
+
+
+def _upsert_lambda_function(
+    lam: Any,
+    account_id: str,
+    region: str,
+    fn_name: str,
+    role_arn: str,
+    zip_bytes: bytes,
+    description: str,
+    env_vars: Dict[str, str],
+    warnings: List[str],
+    layers: List[str] | None = None,
+) -> bool:
+    """Create or update a demo Lambda function with IAM-propagation retry."""
+    for attempt in range(4):
+        try:
+            try:
+                fn_info = lam.get_function(FunctionName=fn_name)
+                fn_tags = fn_info.get("Tags")
+                if fn_tags is None:
+                    fn_arn = (fn_info.get("Configuration") or {}).get(
+                        "FunctionArn",
+                        f"arn:aws:lambda:{region}:{account_id}:function:{fn_name}",
+                    )
+                    fn_tags = lam.list_tags(Resource=fn_arn).get("Tags") or {}
+                if (fn_tags or {}).get("ManagedBy") != "TruvanAI-Demo":
+                    warnings.append(
+                        f"Shadow Lambda {fn_name} exists without ManagedBy=TruvanAI-Demo; skipping overwrite"
+                    )
+                    return False
+                update_kwargs: Dict[str, Any] = {
+                    "FunctionName": fn_name,
+                    "Role": role_arn,
+                    "Description": description,
+                    "Environment": {"Variables": env_vars},
+                }
+                if layers is not None:
+                    update_kwargs["Layers"] = layers
+                lam.update_function_configuration(**update_kwargs)
+            except ClientError as g_exc:
+                if g_exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                    create_kwargs: Dict[str, Any] = {
+                        "FunctionName": fn_name,
+                        "Runtime": "python3.11",
+                        "Role": role_arn,
+                        "Handler": "lambda_function.handler",
+                        "Code": {"ZipFile": zip_bytes},
+                        "Description": description,
+                        "Timeout": 10,
+                        "MemorySize": 128,
+                        "Environment": {"Variables": env_vars},
+                        "Tags": demo_tags(as_kv_list=False),
+                    }
+                    if layers is not None:
+                        create_kwargs["Layers"] = layers
+                    lam.create_function(**create_kwargs)
+                else:
+                    raise
+            return True
+        except ClientError as l_exc:
+            code = l_exc.response.get("Error", {}).get("Code", "")
+            if code == "InvalidParameterValueException" and attempt < 3:
+                time.sleep(4)
+                continue
+            raise
+    return False
+
+
+def _ensure_iam_role(
+    iam: Any,
+    role_name: str,
+    trust_doc: Dict[str, Any],
+    description: str,
+    inline_policy_name: str | None = None,
+    inline_policy_doc: Dict[str, Any] | None = None,
+) -> str:
+    """Create or fetch an IAM role and optionally put its inline policy."""
+    try:
+        resp = iam.create_role(
+            RoleName=role_name,
+            AssumeRolePolicyDocument=json.dumps(trust_doc),
+            Description=description,
+            Tags=demo_tags(),
+        )
+        arn = resp["Role"]["Arn"]
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "EntityAlreadyExists":
+            arn = iam.get_role(RoleName=role_name)["Role"]["Arn"]
+        else:
+            raise
+    if inline_policy_name and inline_policy_doc is not None:
+        iam.put_role_policy(
+            RoleName=role_name,
+            PolicyName=inline_policy_name,
+            PolicyDocument=json.dumps(inline_policy_doc),
+        )
+    return arn
 
 
 def _seed_shadow_ai_edge_cases(
@@ -207,54 +340,17 @@ def _seed_shadow_ai_edge_cases(
         ]
         for lspec in lambda_specs:
             fn_name = lspec["FunctionName"]
-            created_or_updated = False
-            for attempt in range(4):
-                try:
-                    try:
-                        fn_info = lam.get_function(FunctionName=fn_name)
-                        fn_tags = fn_info.get("Tags")
-                        if fn_tags is None:
-                            fn_arn = (fn_info.get("Configuration") or {}).get(
-                                "FunctionArn",
-                                f"arn:aws:lambda:{region}:{account_id}:function:{fn_name}",
-                            )
-                            fn_tags = lam.list_tags(Resource=fn_arn).get("Tags") or {}
-                        if (fn_tags or {}).get("ManagedBy") != "TruvanAI-Demo":
-                            warnings.append(
-                                f"Shadow Lambda {fn_name} exists without ManagedBy=TruvanAI-Demo; skipping overwrite"
-                            )
-                            break
-                        lam.update_function_configuration(
-                            FunctionName=fn_name,
-                            Role=billing_role_arn,
-                            Description=lspec["Description"],
-                            Environment=lspec["Environment"],
-                        )
-                    except ClientError as g_exc:
-                        if g_exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
-                            lam.create_function(
-                                FunctionName=fn_name,
-                                Runtime="python3.11",
-                                Role=billing_role_arn,
-                                Handler="lambda_function.handler",
-                                Code={"ZipFile": zip_bytes},
-                                Description=lspec["Description"],
-                                Timeout=10,
-                                MemorySize=128,
-                                Environment=lspec["Environment"],
-                                Tags={"ManagedBy": "TruvanAI-Demo"},
-                            )
-                        else:
-                            raise
-                    created_or_updated = True
-                    break
-                except ClientError as l_exc:
-                    code = l_exc.response.get("Error", {}).get("Code", "")
-                    if code == "InvalidParameterValueException" and attempt < 3:
-                        time.sleep(4)
-                        continue
-                    raise
-            if created_or_updated:
+            if _upsert_lambda_function(
+                lam=lam,
+                account_id=account_id,
+                region=region,
+                fn_name=fn_name,
+                role_arn=billing_role_arn,
+                zip_bytes=zip_bytes,
+                description=lspec["Description"],
+                env_vars=lspec["Environment"]["Variables"],
+                warnings=warnings,
+            ):
                 summary["lambdas"].append(fn_name)
     except ClientError as exc:
         warnings.append(
@@ -348,32 +444,50 @@ def _seed_shadow_ai_edge_cases(
 
     # 6. Bedrock Model Invocation Logs (non-/truvanai/ log group)
     try:
-        bedrock_events = [
-            {
-                "schemaType": "ModelInvocationLog",
-                "schemaVersion": "1.0",
-                "timestamp": "2026-11-28T05:10:00Z",
-                "accountId": account_id,
-                "region": region,
-                "operation": "InvokeModel",
-                "modelId": "anthropic.claude-3-5-sonnet-20241022-v2:0",
-                "identity": {"arn": f"arn:aws:iam::{account_id}:user/dev-laptop-shadow"},
-                "input": {"inputTokenCount": 1420},
-                "output": {"outputTokenCount": 380},
-            },
-            {
-                "schemaType": "ModelInvocationLog",
-                "schemaVersion": "1.0",
-                "timestamp": "2026-11-28T05:15:00Z",
-                "accountId": account_id,
-                "region": region,
-                "operation": "Converse",
-                "modelId": "amazon.nova-pro-v1:0",
-                "identity": {"arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-ds-notebook-role"},
-                "input": {"inputTokenCount": 980},
-                "output": {"outputTokenCount": 240},
-            },
+        now_utc = datetime.now(timezone.utc)
+        models = [
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            "amazon.nova-pro-v1:0",
+            "anthropic.claude-3-haiku-20240307-v1:0",
+            "meta.llama3-70b-instruct-v1:0",
         ]
+        operations = ["InvokeModel", "Converse", "InvokeModelWithResponseStream"]
+        identities = [
+            f"arn:aws:iam::{account_id}:user/dev-laptop-shadow",
+            f"arn:aws:sts::{account_id}:assumed-role/truvanai-demo-ds-notebook-role/i-0shadow1234567890",
+            f"arn:aws:sts::{account_id}:assumed-role/truvanai-demo-billing-helper-role/lambda-exec-01",
+            f"arn:aws:sts::{account_id}:assumed-role/truvanai-demo-ds-notebook-role/notebook-sess-02",
+        ]
+        bedrock_events: List[Any] = []
+        for idx in range(20):
+            ts = (now_utc - timedelta(minutes=25 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            in_tok = 180 + (idx * 237) % 4600
+            out_tok = 55 + (idx * 113) % 1050
+            lat_ms = 240 + (idx * 179) % 3100
+            bedrock_events.append(
+                {
+                    "schemaType": "ModelInvocationLog",
+                    "schemaVersion": "1.0",
+                    "timestamp": ts,
+                    "accountId": account_id,
+                    "region": region,
+                    "operation": operations[idx % len(operations)],
+                    "modelId": models[idx % len(models)],
+                    "identity": {"arn": identities[idx % len(identities)]},
+                    "input": {"inputTokenCount": in_tok},
+                    "output": {"outputTokenCount": out_tok},
+                    "metrics": {"latencyMs": lat_ms},
+                }
+            )
+        bedrock_events.append(
+            f"{now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} WARN bedrock-invocation-logger healthcheck ping ok"
+        )
+        bedrock_events.append(
+            "Traceback (most recent call last):\n"
+            "  File \"/var/task/handler.py\", line 42, in invoke\n"
+            "    raise TimeoutError(\"Bedrock read timeout after 30000ms\")\n"
+            "TimeoutError: Bedrock read timeout after 30000ms"
+        )
         summary["bedrock_invocation_logs"] = _ensure_cw_log_group_and_events(
             logs,
             "/aws/bedrock/modelinvocations",
@@ -462,6 +576,805 @@ def _seed_shadow_ai_edge_cases(
         )
 
     return summary
+
+
+_AGENTIC_PATTERNS = {
+    "react_tool_loop",
+    "state_graph_autonomous",
+    "planner_executor",
+    "tool_use_loop",
+    "autonomous_ats_workflow",
+    "multi_agent_planner_worker",
+    "autonomous_outbound_loop",
+}
+
+
+def _write_ground_truth(
+    account_id: str,
+    region: str,
+    workloads: List[Dict[str, Any]],
+) -> str:
+    """Write local git-ignored .truvanai/ground_truth.json for discovery evaluation."""
+    entries: List[Dict[str, Any]] = []
+
+    for item in workloads:
+        wkey = item["workload_key"]
+        manifest = item["manifest"]
+        arns = manifest.get("aws_resource_arns") or []
+        entries.append(
+            {
+                "name": wkey,
+                "display_name": manifest.get("name", wkey),
+                "arn": arns[0] if arns else "",
+                "resource_type": manifest.get("aws_service", "s3"),
+                "label": "positive",
+                "agentic": manifest.get("orchestration_pattern", "") in _AGENTIC_PATTERNS,
+                "expected_channels": ["s3", "ssm", "cloudwatch"],
+                "tier": 0,
+                "expected_risk_tier": manifest.get("risk_tier"),
+                "note": f"Structured mock_catalog workload ({manifest.get('orchestration_pattern', '')})",
+            }
+        )
+
+    # Existing _seed_shadow_ai_edge_cases resources
+    entries.extend(
+        [
+            {
+                "name": "truvanai-demo-billing-helper-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-billing-helper-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "IAM role with AllowBedrockInvoke inline policy",
+            },
+            {
+                "name": "truvanai-demo-ds-notebook-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-ds-notebook-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam", "bedrock_logs"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "IAM role with Bedrock, SageMaker, and Bedrock AgentCore invoke permissions",
+            },
+            {
+                "name": "billing-csv-helper",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:billing-csv-helper",
+                "resource_type": "lambda",
+                "label": "ambiguous",
+                "agentic": None,
+                "expected_channels": ["lambda"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Mundane name & no AI env vars/code, but attached to billing-helper-role with Bedrock permissions",
+            },
+            {
+                "name": "invoice-enrichment-fn",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:invoice-enrichment-fn",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["lambda"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Shadow Lambda with OPENAI_API_KEY env var",
+            },
+            {
+                "name": "support-triage-worker",
+                "arn": f"arn:aws:ecs:{region}:{account_id}:task-definition/{SHADOW_ECS_FAMILY}",
+                "resource_type": "ecs_task_definition",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["ecs"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Shadow ECS task def with ANTHROPIC_API_KEY and LANGCHAIN_TRACING_V2",
+            },
+            {
+                "name": "contract-clause-extractor",
+                "arn": f"arn:aws:states:{region}:{account_id}:stateMachine:{SHADOW_SFN_NAME}",
+                "resource_type": "step_function",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["stepfunctions"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Single-step Step Function calling bedrock:invokeModel",
+            },
+            {
+                "name": "dev-laptop-shadow",
+                "arn": f"arn:aws:iam::{account_id}:user/dev-laptop-shadow",
+                "resource_type": "bedrock_caller",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["bedrock_logs"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "IAM user identity observed in Bedrock ModelInvocationLog",
+            },
+            {
+                "name": "api.openai.com",
+                "arn": "",
+                "resource_type": "vpc_egress",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["route53_egress"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Route53 DNS egress to api.openai.com",
+            },
+            {
+                "name": "api.anthropic.com",
+                "arn": "",
+                "resource_type": "vpc_egress",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["route53_egress"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Route53 DNS egress to api.anthropic.com",
+            },
+            {
+                "name": "unregistered-pricing-bot",
+                "arn": f"arn:aws:ssm:{region}:{account_id}:parameter/truvanai/ai-workloads/unregistered-pricing-bot/config",
+                "resource_type": "ssm_orphan",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["ssm"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "SSM-only orphan AI workload (langchain react_tool_loop)",
+            },
+            {
+                "name": "/app/shadow-rag-assistant",
+                "arn": f"arn:aws:logs:{region}:{account_id}:log-group:/app/shadow-rag-assistant",
+                "resource_type": "cloudwatch_log_group",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["cloudwatch"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Non-/truvanai/ CW log group showing bedrock:InvokeModel and openai.chat.completions",
+            },
+        ]
+    )
+
+    # Phase B decoys (negatives)
+    entries.append(
+        {
+            "name": HARD_MODE_PLAIN_ROLE,
+            "arn": f"arn:aws:iam::{account_id}:role/{HARD_MODE_PLAIN_ROLE}",
+            "resource_type": "iam_role",
+            "label": "negative",
+            "agentic": False,
+            "expected_channels": [],
+            "tier": 1,
+            "expected_risk_tier": None,
+            "note": "Plain logs-only IAM role",
+        }
+    )
+    for fn_name in HARD_MODE_PLAIN_LAMBDAS:
+        entries.append(
+            {
+                "name": fn_name,
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:{fn_name}",
+                "resource_type": "lambda",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Plain non-AI Lambda microservice",
+            }
+        )
+    entries.extend(
+        [
+            {
+                "name": HARD_MODE_NAME_TRAP_LAMBDA,
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:{HARD_MODE_NAME_TRAP_LAMBDA}",
+                "resource_type": "lambda",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Name trap Lambda (contains 'openai' in name, plain role, no AI env/code)",
+            },
+            {
+                "name": "bedrock-readonly-auditor",
+                "arn": f"arn:aws:iam::{account_id}:role/bedrock-readonly-auditor",
+                "resource_type": "iam_role",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Read-only bedrock:List* and bedrock:Get* permissions only",
+            },
+            {
+                "name": "truvanai-demo-bedrock-denied-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-bedrock-denied-role",
+                "resource_type": "iam_role",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Allow bedrock:InvokeModel overridden by explicit Deny bedrock:*",
+            },
+            {
+                "name": HARD_MODE_ECS_DECOY_FAMILY,
+                "arn": f"arn:aws:ecs:{region}:{account_id}:task-definition/{HARD_MODE_ECS_DECOY_FAMILY}",
+                "resource_type": "ecs_task_definition",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "ECS task definition with 'ai' in name but no AI env vars or AI role",
+            },
+            {
+                "name": HARD_MODE_CW_DECOY_LOG_GROUP,
+                "arn": f"arn:aws:logs:{region}:{account_id}:log-group:{HARD_MODE_CW_DECOY_LOG_GROUP}",
+                "resource_type": "cloudwatch_log_group",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "CW log group whose prose mentions AI/chatbot without AI API calls",
+            },
+        ]
+    )
+    for lookalike in HARD_MODE_DNS_LOOKALIKES:
+        domain = lookalike.rstrip(".")
+        entries.append(
+            {
+                "name": domain,
+                "arn": "",
+                "resource_type": "vpc_egress",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": f"DNS look-alike negative ({domain})",
+            }
+        )
+
+    gt_path = Path(".truvanai") / "ground_truth.json"
+    gt_path.parent.mkdir(parents=True, exist_ok=True)
+    gt_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+    return str(gt_path)
+
+
+def _seed_hard_mode(
+    session: Any,
+    account_id: str,
+    region: str,
+    ssm: Any,
+    logs: Any,
+    warnings: List[str],
+) -> Dict[str, Any]:
+    """Seed Phase B+ hard-mode decoys, realistic noise, and adversarial AI workloads ($0)."""
+    summary: Dict[str, Any] = {
+        "plain_role": None,
+        "decoy_iam_roles": [],
+        "decoy_lambdas": [],
+        "decoy_ecs_task_defs": [],
+        "decoy_cw_logs": 0,
+        "dns_noise_events": 0,
+    }
+    _ = ssm  # reserved for later phases
+
+    # 1. Plain role (logs only) + IAM decoy roles
+    plain_role_arn = f"arn:aws:iam::{account_id}:role/{HARD_MODE_PLAIN_ROLE}"
+    try:
+        iam = session.client("iam")
+        plain_role_arn = _ensure_iam_role(
+            iam=iam,
+            role_name=HARD_MODE_PLAIN_ROLE,
+            trust_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Principal": {"Service": ["lambda.amazonaws.com", "ecs-tasks.amazonaws.com"]},
+                        "Action": "sts:AssumeRole",
+                    }
+                ],
+            },
+            description="TruvanAI demo plain logs-only role (negative control)",
+            inline_policy_name="PlainLogsOnly",
+            inline_policy_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": [
+                            "logs:CreateLogGroup",
+                            "logs:CreateLogStream",
+                            "logs:PutLogEvents",
+                        ],
+                        "Resource": "*",
+                    }
+                ],
+            },
+        )
+        summary["plain_role"] = HARD_MODE_PLAIN_ROLE
+
+        decoy_roles = [
+            (
+                "bedrock-readonly-auditor",
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Principal": {"Service": "ec2.amazonaws.com"},
+                            "Action": "sts:AssumeRole",
+                        }
+                    ],
+                },
+                "BedrockReadOnlyAudit",
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Action": ["bedrock:List*", "bedrock:Get*"],
+                            "Resource": "*",
+                        }
+                    ],
+                },
+            ),
+            (
+                "truvanai-demo-bedrock-denied-role",
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Principal": {"Service": "lambda.amazonaws.com"},
+                            "Action": "sts:AssumeRole",
+                        }
+                    ],
+                },
+                "AllowThenDenyBedrock",
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Action": "bedrock:InvokeModel",
+                            "Resource": "*",
+                        },
+                        {
+                            "Effect": "Deny",
+                            "Action": "bedrock:*",
+                            "Resource": "*",
+                        },
+                    ],
+                },
+            ),
+        ]
+        for r_name, t_doc, p_name, p_doc in decoy_roles:
+            _ensure_iam_role(
+                iam=iam,
+                role_name=r_name,
+                trust_doc=t_doc,
+                description="TruvanAI demo decoy IAM role (negative control)",
+                inline_policy_name=p_name,
+                inline_policy_doc=p_doc,
+            )
+            summary["decoy_iam_roles"].append(r_name)
+    except ClientError as exc:
+        warnings.append(
+            f"Hard-mode IAM seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
+        )
+
+    # 2. 4 plain Lambdas (svc-001..svc-004) + name-trap Lambda (openai-cost-report-exporter)
+    try:
+        lam = session.client("lambda", region_name=region)
+        stub_zip = _make_stub_lambda_zip()
+        for fn_name in HARD_MODE_PLAIN_LAMBDAS:
+            if _upsert_lambda_function(
+                lam=lam,
+                account_id=account_id,
+                region=region,
+                fn_name=fn_name,
+                role_arn=plain_role_arn,
+                zip_bytes=stub_zip,
+                description=f"Standard microservice {fn_name} (no AI)",
+                env_vars={"LOG_LEVEL": "INFO", "SERVICE_ID": fn_name},
+                warnings=warnings,
+            ):
+                summary["decoy_lambdas"].append(fn_name)
+
+        if _upsert_lambda_function(
+            lam=lam,
+            account_id=account_id,
+            region=region,
+            fn_name=HARD_MODE_NAME_TRAP_LAMBDA,
+            role_arn=plain_role_arn,
+            zip_bytes=stub_zip,
+            description="Exports monthly vendor billing CSVs (no LLM calls)",
+            env_vars={"REPORT_BUCKET": "finance-reports", "CURRENCY": "USD"},
+            warnings=warnings,
+        ):
+            summary["decoy_lambdas"].append(HARD_MODE_NAME_TRAP_LAMBDA)
+    except ClientError as exc:
+        warnings.append(
+            f"Hard-mode Lambda seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
+        )
+
+    # 3. ECS task definition decoy (ai-docs-site, no AI env vars)
+    try:
+        ecs = session.client("ecs", region_name=region)
+        ecs.register_task_definition(
+            family=HARD_MODE_ECS_DECOY_FAMILY,
+            networkMode="awsvpc",
+            requiresCompatibilities=["FARGATE"],
+            cpu="256",
+            memory="512",
+            taskRoleArn=plain_role_arn,
+            containerDefinitions=[
+                {
+                    "name": "docs-web",
+                    "image": "public.ecr.aws/docker/library/nginx:alpine",
+                    "essential": True,
+                    "environment": [
+                        {"name": "PORT", "value": "8080"},
+                        {"name": "SITE_TITLE", "value": "Internal Engineering Docs"},
+                    ],
+                }
+            ],
+            tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
+        )
+        summary["decoy_ecs_task_defs"].append(HARD_MODE_ECS_DECOY_FAMILY)
+    except ClientError as exc:
+        warnings.append(
+            f"Hard-mode ECS seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
+        )
+
+    # 4. CW log group decoy (/app/chatbot-faq-content) mentioning AI in prose only
+    try:
+        summary["decoy_cw_logs"] = _ensure_cw_log_group_and_events(
+            logs,
+            HARD_MODE_CW_DECOY_LOG_GROUP,
+            "app-stdout",
+            [
+                "INFO Rendering static FAQ article: How our AI assistant privacy policy works",
+                "INFO Cache hit for /faq/what-is-generative-ai (200 OK, 4ms)",
+            ],
+            demo_tags(as_kv_list=False),
+        )
+    except ClientError as exc:
+        warnings.append(
+            f"Hard-mode CW decoy seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
+        )
+
+    # 5. 200 benign DNS lookups + 3 look-alike negatives in resolver log group
+    try:
+        dns_entries: List[Dict[str, Any]] = []
+        for idx in range(200):
+            domain = HARD_MODE_BENIGN_DOMAINS[idx % len(HARD_MODE_BENIGN_DOMAINS)]
+            dns_entries.append(
+                {
+                    "version": "1.100000",
+                    "account_id": account_id,
+                    "region": region,
+                    "query_name": domain,
+                    "query_type": "A",
+                    "rcode": "NOERROR",
+                    "srcaddr": f"10.0.{(idx // 50) + 1}.{(idx % 50) + 10}",
+                    "srcids": {"instance": f"i-0benign{idx:010d}"},
+                }
+            )
+        for idx, lookalike in enumerate(HARD_MODE_DNS_LOOKALIKES):
+            dns_entries.append(
+                {
+                    "version": "1.100000",
+                    "account_id": account_id,
+                    "region": region,
+                    "query_name": lookalike,
+                    "query_type": "A",
+                    "rcode": "NOERROR",
+                    "srcaddr": f"10.0.9.{10 + idx}",
+                    "srcids": {"instance": f"i-0lookalike{idx:07d}"},
+                }
+            )
+        summary["dns_noise_events"] = _ensure_cw_log_group_and_events(
+            logs,
+            "/aws/route53/resolver-query-logs-demo",
+            "vpc-egress-noise",
+            dns_entries,
+            demo_tags(as_kv_list=False),
+        )
+    except ClientError as exc:
+        warnings.append(
+            f"Hard-mode DNS noise seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
+        )
+
+    return summary
+
+
+_AGENTIC_PATTERNS = {
+    "react_tool_loop",
+    "state_graph_autonomous",
+    "planner_executor",
+    "tool_use_loop",
+    "autonomous_ats_workflow",
+    "multi_agent_planner_worker",
+    "autonomous_outbound_loop",
+}
+
+
+def _write_ground_truth(
+    account_id: str,
+    region: str,
+    workloads: List[Dict[str, Any]],
+) -> str:
+    """Write local git-ignored .truvanai/ground_truth.json for discovery evaluation."""
+    entries: List[Dict[str, Any]] = []
+
+    for item in workloads:
+        wkey = item["workload_key"]
+        manifest = item["manifest"]
+        arns = manifest.get("aws_resource_arns") or []
+        entries.append(
+            {
+                "name": wkey,
+                "display_name": manifest.get("name", wkey),
+                "arn": arns[0] if arns else "",
+                "resource_type": manifest.get("aws_service", "s3"),
+                "label": "positive",
+                "agentic": manifest.get("orchestration_pattern", "") in _AGENTIC_PATTERNS,
+                "expected_channels": ["s3", "ssm", "cloudwatch"],
+                "tier": 0,
+                "expected_risk_tier": manifest.get("risk_tier"),
+                "note": f"Structured mock_catalog workload ({manifest.get('orchestration_pattern', '')})",
+            }
+        )
+
+    # Existing _seed_shadow_ai_edge_cases resources
+    entries.extend(
+        [
+            {
+                "name": "truvanai-demo-billing-helper-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-billing-helper-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "IAM role with AllowBedrockInvoke inline policy",
+            },
+            {
+                "name": "truvanai-demo-ds-notebook-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-ds-notebook-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam", "bedrock_logs"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "IAM role with Bedrock, SageMaker, and Bedrock AgentCore invoke permissions",
+            },
+            {
+                "name": "billing-csv-helper",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:billing-csv-helper",
+                "resource_type": "lambda",
+                "label": "ambiguous",
+                "agentic": None,
+                "expected_channels": ["lambda"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Mundane name & no AI env vars/code, but attached to billing-helper-role with Bedrock permissions",
+            },
+            {
+                "name": "invoice-enrichment-fn",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:invoice-enrichment-fn",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["lambda"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Shadow Lambda with OPENAI_API_KEY env var",
+            },
+            {
+                "name": "support-triage-worker",
+                "arn": f"arn:aws:ecs:{region}:{account_id}:task-definition/{SHADOW_ECS_FAMILY}",
+                "resource_type": "ecs_task_definition",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["ecs"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Shadow ECS task def with ANTHROPIC_API_KEY and LANGCHAIN_TRACING_V2",
+            },
+            {
+                "name": "contract-clause-extractor",
+                "arn": f"arn:aws:states:{region}:{account_id}:stateMachine:{SHADOW_SFN_NAME}",
+                "resource_type": "step_function",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["stepfunctions"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Single-step Step Function calling bedrock:invokeModel",
+            },
+            {
+                "name": "dev-laptop-shadow",
+                "arn": f"arn:aws:iam::{account_id}:user/dev-laptop-shadow",
+                "resource_type": "bedrock_caller",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["bedrock_logs"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "IAM user identity observed in Bedrock ModelInvocationLog",
+            },
+            {
+                "name": "api.openai.com",
+                "arn": "",
+                "resource_type": "vpc_egress",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["route53_egress"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Route53 DNS egress to api.openai.com",
+            },
+            {
+                "name": "api.anthropic.com",
+                "arn": "",
+                "resource_type": "vpc_egress",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["route53_egress"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Route53 DNS egress to api.anthropic.com",
+            },
+            {
+                "name": "unregistered-pricing-bot",
+                "arn": f"arn:aws:ssm:{region}:{account_id}:parameter/truvanai/ai-workloads/unregistered-pricing-bot/config",
+                "resource_type": "ssm_orphan",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["ssm"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "SSM-only orphan AI workload (langchain react_tool_loop)",
+            },
+            {
+                "name": "/app/shadow-rag-assistant",
+                "arn": f"arn:aws:logs:{region}:{account_id}:log-group:/app/shadow-rag-assistant",
+                "resource_type": "cloudwatch_log_group",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["cloudwatch"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Non-/truvanai/ CW log group showing bedrock:InvokeModel and openai.chat.completions",
+            },
+        ]
+    )
+
+    # Phase B decoys (negatives)
+    entries.append(
+        {
+            "name": HARD_MODE_PLAIN_ROLE,
+            "arn": f"arn:aws:iam::{account_id}:role/{HARD_MODE_PLAIN_ROLE}",
+            "resource_type": "iam_role",
+            "label": "negative",
+            "agentic": False,
+            "expected_channels": [],
+            "tier": 1,
+            "expected_risk_tier": None,
+            "note": "Plain logs-only IAM role",
+        }
+    )
+    for fn_name in HARD_MODE_PLAIN_LAMBDAS:
+        entries.append(
+            {
+                "name": fn_name,
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:{fn_name}",
+                "resource_type": "lambda",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Plain non-AI Lambda microservice",
+            }
+        )
+    entries.extend(
+        [
+            {
+                "name": HARD_MODE_NAME_TRAP_LAMBDA,
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:{HARD_MODE_NAME_TRAP_LAMBDA}",
+                "resource_type": "lambda",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Name trap Lambda (contains 'openai' in name, plain role, no AI env/code)",
+            },
+            {
+                "name": "bedrock-readonly-auditor",
+                "arn": f"arn:aws:iam::{account_id}:role/bedrock-readonly-auditor",
+                "resource_type": "iam_role",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Read-only bedrock:List* and bedrock:Get* permissions only",
+            },
+            {
+                "name": "truvanai-demo-bedrock-denied-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-bedrock-denied-role",
+                "resource_type": "iam_role",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Allow bedrock:InvokeModel overridden by explicit Deny bedrock:*",
+            },
+            {
+                "name": HARD_MODE_ECS_DECOY_FAMILY,
+                "arn": f"arn:aws:ecs:{region}:{account_id}:task-definition/{HARD_MODE_ECS_DECOY_FAMILY}",
+                "resource_type": "ecs_task_definition",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "ECS task definition with 'ai' in name but no AI env vars or AI role",
+            },
+            {
+                "name": HARD_MODE_CW_DECOY_LOG_GROUP,
+                "arn": f"arn:aws:logs:{region}:{account_id}:log-group:{HARD_MODE_CW_DECOY_LOG_GROUP}",
+                "resource_type": "cloudwatch_log_group",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "CW log group whose prose mentions AI/chatbot without AI API calls",
+            },
+        ]
+    )
+    for lookalike in HARD_MODE_DNS_LOOKALIKES:
+        domain = lookalike.rstrip(".")
+        entries.append(
+            {
+                "name": domain,
+                "arn": "",
+                "resource_type": "vpc_egress",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": f"DNS look-alike negative ({domain})",
+            }
+        )
+
+    gt_path = Path(".truvanai") / "ground_truth.json"
+    gt_path.parent.mkdir(parents=True, exist_ok=True)
+    gt_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+    return str(gt_path)
 
 
 def resolve_bucket_name(account_id: str, region: str, override: str = "") -> str:
@@ -671,6 +1584,19 @@ def seed_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
         logs=logs,
         warnings=warnings,
     )
+    hard_mode_seeded = _seed_hard_mode(
+        session=session,
+        account_id=account_id,
+        region=region,
+        ssm=ssm,
+        logs=logs,
+        warnings=warnings,
+    )
+    ground_truth_path = _write_ground_truth(
+        account_id=account_id,
+        region=region,
+        workloads=workloads,
+    )
 
     return {
         "aws_account_id": account_id,
@@ -682,5 +1608,7 @@ def seed_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
         "cloudwatch_streams_written": cw_streams_written,
         "cloudwatch_events_written": cw_events_written,
         "shadow_ai_seeded": shadow_ai_seeded,
+        "hard_mode_seeded": hard_mode_seeded,
+        "ground_truth_path": ground_truth_path,
         "warnings": sorted(set(warnings)),
     }

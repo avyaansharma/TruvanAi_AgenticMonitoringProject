@@ -1,0 +1,317 @@
+{
+  "phase": "baseline_before",
+  "note": "Phase A baseline before any seeder/eval changes. Ground truth not yet created.",
+  "cold_crawl": {
+    "discovered_count": 24,
+    "agents_count": 8,
+    "non_agents_count": 16,
+    "gemini_classified_count": 24,
+    "heuristic_classified_count": 0,
+    "cached_count": 0,
+    "s3_etag_skipped_count": 0,
+    "s3_manifests_total": 12,
+    "reclassified_count": 24,
+    "gemini_calls_made": 5,
+    "crawl_duration_ms": 65719.4,
+    "ssm_synced_count": 13,
+    "cloudwatch_active_count": 17,
+    "config_drift_count": 2,
+    "warnings": []
+  },
+  "warm_crawl": {
+    "discovered_count": 24,
+    "agents_count": 8,
+    "non_agents_count": 16,
+    "gemini_classified_count": 24,
+    "heuristic_classified_count": 0,
+    "cached_count": 24,
+    "s3_etag_skipped_count": 12,
+    "s3_manifests_total": 12,
+    "reclassified_count": 0,
+    "gemini_calls_made": 0,
+    "crawl_duration_ms": 43521.0,
+    "ssm_synced_count": 13,
+    "cloudwatch_active_count": 17,
+    "config_drift_count": 2,
+    "warnings": []
+  },
+  "registry_count": 26,
+  "registry_items": [
+    {
+      "workload_key": "customer-refund-agent",
+      "name": "CustomerRefundAgent",
+      "aws_service": "bedrock-agent",
+      "is_agent": true,
+      "risk_tier": "high",
+      "aws_resource_arns": [
+        "arn:aws:bedrock:ap-southeast-2:872792314127:agent/AGREFUND91",
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:truvanai-refund-action-group"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "demand-forecast-pipeline",
+      "name": "DemandForecastPipeline",
+      "aws_service": "sagemaker",
+      "is_agent": false,
+      "risk_tier": "low",
+      "aws_resource_arns": [
+        "arn:aws:sagemaker:ap-southeast-2:872792314127:processing-job/truvanai-demand-forecast"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "devops-pr-review-agent",
+      "name": "DevOpsPRReviewAgent",
+      "aws_service": "lambda",
+      "is_agent": true,
+      "risk_tier": "low",
+      "aws_resource_arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:truvanai-pr-review-agent"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "email-summarizer-endpoint",
+      "name": "EmailSummarizerEndpoint",
+      "aws_service": "lambda",
+      "is_agent": false,
+      "risk_tier": "low",
+      "aws_resource_arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:truvanai-email-summarizer"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "finops-multi-agent-orchestrator",
+      "name": "FinOpsMultiAgentOrchestrator",
+      "aws_service": "ecs",
+      "is_agent": true,
+      "risk_tier": "medium",
+      "aws_resource_arns": [
+        "arn:aws:ecs:ap-southeast-2:872792314127:service/truvanai-finops-multi-agent"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "fraud-scoring-realtime-ml",
+      "name": "FraudScoringRealtimeML",
+      "aws_service": "sagemaker",
+      "is_agent": false,
+      "risk_tier": "high",
+      "aws_resource_arns": [
+        "arn:aws:sagemaker:ap-southeast-2:872792314127:endpoint/truvanai-fraud-lgbm-rt"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "hr-resume-screening-agent",
+      "name": "HRResumeScreeningAgent",
+      "aws_service": "bedrock-agent",
+      "is_agent": true,
+      "risk_tier": "high",
+      "aws_resource_arns": [
+        "arn:aws:bedrock:ap-southeast-2:872792314127:agent/AGHRREC42"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "legal-doc-search-rag",
+      "name": "LegalDocSearchRAG",
+      "aws_service": "bedrock",
+      "is_agent": false,
+      "risk_tier": "medium",
+      "aws_resource_arns": [
+        "arn:aws:bedrock:ap-southeast-2:872792314127:knowledge-base/KBLEGAL01"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "live-ecs-support-triage-worker",
+      "name": "support-triage-worker",
+      "aws_service": "ecs",
+      "is_agent": false,
+      "risk_tier": "medium",
+      "aws_resource_arns": [
+        "arn:aws:ecs:ap-southeast-2:872792314127:task-definition/support-triage-worker:4"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "live-ecs-truvanai-production-api",
+      "name": "truvanai-production-api",
+      "aws_service": "ecs",
+      "is_agent": false,
+      "risk_tier": "medium",
+      "aws_resource_arns": [
+        "arn:aws:ecs:ap-southeast-2:872792314127:task-definition/truvanai-production-api:1"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "live-lambda-billing-csv-helper",
+      "name": "billing-csv-helper",
+      "aws_service": "lambda",
+      "is_agent": false,
+      "risk_tier": "low",
+      "aws_resource_arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:billing-csv-helper"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "live-lambda-invoice-enrichment-fn",
+      "name": "invoice-enrichment-fn",
+      "aws_service": "lambda",
+      "is_agent": false,
+      "risk_tier": "low",
+      "aws_resource_arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:invoice-enrichment-fn"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "live-sfn-contract-clause-extractor",
+      "name": "contract-clause-extractor",
+      "aws_service": "stepfunctions",
+      "is_agent": false,
+      "risk_tier": "medium",
+      "aws_resource_arns": [
+        "arn:aws:states:ap-southeast-2:872792314127:stateMachine:contract-clause-extractor"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "sales-rfp-drafting-agent",
+      "name": "SalesRFPDraftingAgent",
+      "aws_service": "ecs",
+      "is_agent": true,
+      "risk_tier": "medium",
+      "aws_resource_arns": [
+        "arn:aws:ecs:ap-southeast-2:872792314127:service/truvanai-rfp-agent"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "secops-incident-responder",
+      "name": "SecOpsIncidentResponder",
+      "aws_service": "lambda",
+      "is_agent": true,
+      "risk_tier": "high",
+      "aws_resource_arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:truvanai-secops-orchestrator",
+        "arn:aws:wafv2:ap-southeast-2:872792314127:regional/ipset/truvanai-blocklist"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "shadow-bedrock-caller-dev-laptop-shadow",
+      "name": "BedrockCaller:dev-laptop-shadow",
+      "aws_service": "bedrock-runtime",
+      "is_agent": false,
+      "risk_tier": "medium",
+      "aws_resource_arns": [
+        "arn:aws:iam::872792314127:user/dev-laptop-shadow"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "shadow-bedrock-caller-truvanai-demo-ds-notebook-role",
+      "name": "BedrockCaller:truvanai-demo-ds-notebook-role",
+      "aws_service": "bedrock-runtime",
+      "is_agent": false,
+      "risk_tier": "medium",
+      "aws_resource_arns": [
+        "arn:aws:iam::872792314127:role/truvanai-demo-ds-notebook-role"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "shadow-cw-app-shadow-rag-assistant",
+      "name": "shadow-rag-assistant",
+      "aws_service": "cloudwatch",
+      "is_agent": false,
+      "risk_tier": "medium",
+      "aws_resource_arns": [],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "shadow-egress-api-anthropic-com",
+      "name": "ExternalLLM-Egress:api.anthropic.com",
+      "aws_service": "vpc-egress",
+      "is_agent": false,
+      "risk_tier": "high",
+      "aws_resource_arns": [],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "shadow-egress-api-openai-com",
+      "name": "ExternalLLM-Egress:api.openai.com",
+      "aws_service": "vpc-egress",
+      "is_agent": false,
+      "risk_tier": "high",
+      "aws_resource_arns": [],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "shadow-iam-truvanai-demo-ds-notebook-role",
+      "name": "truvanai-demo-ds-notebook-role",
+      "aws_service": "iam",
+      "is_agent": false,
+      "risk_tier": "medium",
+      "aws_resource_arns": [
+        "arn:aws:iam::872792314127:role/truvanai-demo-ds-notebook-role"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "shadow-marketing-copy-bot",
+      "name": "ShadowMarketingCopyBot",
+      "aws_service": "lambda",
+      "is_agent": true,
+      "risk_tier": "prohibited",
+      "aws_resource_arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:mkt-shadow-copy-agent"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "support-ticket-classifier",
+      "name": "SupportTicketClassifier",
+      "aws_service": "sagemaker",
+      "is_agent": false,
+      "risk_tier": "low",
+      "aws_resource_arns": [
+        "arn:aws:sagemaker:ap-southeast-2:872792314127:endpoint/truvanai-ticket-xgb"
+      ],
+      "classification_source": "gemini"
+    },
+    {
+      "workload_key": "truvanai-crawler-agent",
+      "name": "TruvanAI-Crawler",
+      "aws_service": "truvanai-platform",
+      "is_agent": true,
+      "risk_tier": "low",
+      "aws_resource_arns": [],
+      "classification_source": "self_dogfood"
+    },
+    {
+      "workload_key": "truvanai-observer-agent",
+      "name": "TruvanAI-Observer",
+      "aws_service": "truvanai-platform",
+      "is_agent": true,
+      "risk_tier": "low",
+      "aws_resource_arns": [],
+      "classification_source": "self_dogfood"
+    },
+    {
+      "workload_key": "unregistered-pricing-bot",
+      "name": "UnregisteredPricingBot",
+      "aws_service": "ecs",
+      "is_agent": true,
+      "risk_tier": "high",
+      "aws_resource_arns": [],
+      "classification_source": "gemini"
+    }
+  ]
+}

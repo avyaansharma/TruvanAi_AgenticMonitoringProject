@@ -36,6 +36,7 @@ Thumbs.db
 bugs.md
 context.md
 docs/superpowers/
+.truvanai/
 
 # Terraform
 .terraform/
