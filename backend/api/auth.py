@@ -5,12 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import hmac
+import logging
 from typing import Any, Callable, Dict, List
 
 from fastapi import HTTPException, Request
 import jwt
 
 from backend.config import Settings
+
+logger = logging.getLogger(__name__)
 
 ROLE_LEVELS: Dict[str, int] = {
     "viewer": 1,
@@ -31,7 +34,7 @@ class AuthPrincipal:
 @lru_cache(maxsize=8)
 def _get_jwk_client(jwks_url: str) -> jwt.PyJWKClient:
     """Return a cached PyJWKClient for JWKS key resolution."""
-    return jwt.PyJWKClient(jwks_url)
+    return jwt.PyJWKClient(jwks_url, timeout=5, cache_keys=True)
 
 
 def _lookup_claim(claims: Dict[str, Any], claim_path: str) -> Any:
@@ -133,6 +136,33 @@ def validate_production_security(cfg: Settings) -> None:
             "Production mode (TRUVANAI_ENV=production) refuses to start without required security "
             f"configuration: {', '.join(missing)}"
         )
+
+    if cfg.truvanai_jwt_jwks_url.strip():
+        missing_claims = [
+            name
+            for name, val in (
+                ("TRUVANAI_JWT_ISSUER", cfg.truvanai_jwt_issuer.strip()),
+                ("TRUVANAI_JWT_AUDIENCE", cfg.truvanai_jwt_audience.strip()),
+            )
+            if not val
+        ]
+        if missing_claims:
+            logger.warning(
+                "TRUVANAI_JWT_JWKS_URL is configured without %s; JWT issuer/audience verification is disabled.",
+                " and ".join(missing_claims),
+            )
+
+    for env_name, secret_val in (
+        ("TRUVANAI_JWT_SECRET", cfg.truvanai_jwt_secret.strip()),
+        ("TRUVANAI_ACTION_TOKEN", cfg.truvanai_action_token.strip()),
+        ("TRUVANAI_EVENTBRIDGE_SECRET", cfg.effective_eventbridge_secret),
+    ):
+        if secret_val and len(secret_val) < 32:
+            logger.warning(
+                "Configured production secret %s is shorter than 32 characters (%d chars); consider rotating to >= 32 chars.",
+                env_name,
+                len(secret_val),
+            )
 
 
 def authenticate_request(

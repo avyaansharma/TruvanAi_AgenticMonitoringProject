@@ -89,8 +89,10 @@ def test_micro_batched_classification_and_incremental_hash_cache(db_session_fact
         def generate_content(self, *, model, contents, config):
             call_counter["count"] += 1
             # Extract workload_keys from JSON payload inside prompt
-            marker = "WORKLOADS_BATCH:\n"
-            raw_json = contents.split(marker, 1)[1].strip()
+            if "<UNTRUSTED_EVIDENCE>" in contents:
+                raw_json = contents.split("<UNTRUSTED_EVIDENCE>", 1)[1].split("</UNTRUSTED_EVIDENCE>", 1)[0].strip()
+            else:
+                raw_json = contents.split("WORKLOADS_BATCH:\n", 1)[1].strip()
             blocks = json.loads(raw_json)
             items = []
             for b in blocks:
@@ -357,8 +359,11 @@ def test_crawler_chat_span_wraps_real_gemini_call_duration(db_session_factory, m
     class SlowFakeBatchModels:
         def generate_content(self, *, model, contents, config):
             time.sleep(0.03)  # 30ms simulated Gemini latency
-            marker = "WORKLOADS_BATCH:\n"
-            blocks = json.loads(contents.split(marker, 1)[1].strip())
+            if "<UNTRUSTED_EVIDENCE>" in contents:
+                raw_json = contents.split("<UNTRUSTED_EVIDENCE>", 1)[1].split("</UNTRUSTED_EVIDENCE>", 1)[0].strip()
+            else:
+                raw_json = contents.split("WORKLOADS_BATCH:\n", 1)[1].strip()
+            blocks = json.loads(raw_json)
             items = [
                 {
                     "workload_key": b["workload_key"],
@@ -471,7 +476,11 @@ def test_s3_etag_warm_skip_zero_get_objects_and_invalidation(db_session_factory,
 
     class FakeBatchModels:
         def generate_content(self, *, model, contents, config):
-            blocks = json.loads(contents.split("WORKLOADS_BATCH:\n", 1)[1].strip())
+            if "<UNTRUSTED_EVIDENCE>" in contents:
+                raw_json = contents.split("<UNTRUSTED_EVIDENCE>", 1)[1].split("</UNTRUSTED_EVIDENCE>", 1)[0].strip()
+            else:
+                raw_json = contents.split("WORKLOADS_BATCH:\n", 1)[1].strip()
+            blocks = json.loads(raw_json)
             items = [
                 {
                     "workload_key": b["workload_key"],

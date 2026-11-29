@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import case, func, inspect, or_
-from sqlalchemy.orm import Session, load_only, sessionmaker
+from sqlalchemy.orm import Session, defer, load_only, sessionmaker
 
 from backend.agents.crawler_agent import run_crawler_agent
 from backend.agents.observability_agent import run_observability_agent
@@ -204,6 +204,7 @@ def create_app(
     executor = ThreadPoolExecutor(max_workers=2)
     tracer_cache: Dict[str, Tuple[Any, Any]] = {}
     tracer_lock = threading.Lock()
+    job_enqueue_lock = threading.Lock()
 
     def _mark_interrupted_jobs(factory: sessionmaker[Session] | Callable[[], Session]) -> None:
         try:
@@ -308,10 +309,16 @@ def create_app(
             )
         return response
 
+    cors_origins = list(startup_cfg.effective_cors_origins)
+    if "*" in cors_origins:
+        logger.warning(
+            "Wildcard '*' removed from CORS allow_origins because allow_credentials=True"
+        )
+        cors_origins = [origin for origin in cors_origins if origin != "*"]
     cors_origin_regex = startup_cfg.truvanai_cors_origin_regex.strip() or None
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=startup_cfg.effective_cors_origins,
+        allow_origins=cors_origins,
         allow_origin_regex=cors_origin_regex,
         allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
@@ -574,9 +581,12 @@ def create_app(
         if is_agent is not None:
             q = q.filter(AIRegistry.is_agent == is_agent)
         if risk_tier:
-            q = q.filter(AIRegistry.risk_tier == risk_tier)
+            q = q.filter(func.coalesce(AIRegistry.risk_tier_confirmed, AIRegistry.risk_tier) == risk_tier)
         if eu_ai_act_category:
-            q = q.filter(AIRegistry.eu_ai_act_category == eu_ai_act_category)
+            q = q.filter(
+                func.coalesce(AIRegistry.eu_ai_act_confirmed, AIRegistry.eu_ai_act_category)
+                == eu_ai_act_category
+            )
         if config_drift is not None:
             q = q.filter(AIRegistry.config_drift_detected == config_drift)
         if business_unit:
@@ -632,7 +642,10 @@ def create_app(
 
         cfg = _get_cfg()
         now_dt = datetime.now(timezone.utc)
-        actor = (payload.confirmed_by or "").strip() or principal.subject or "operator"
+        if principal.auth_method == "jwt":
+            actor = principal.subject
+        else:
+            actor = (payload.confirmed_by or "").strip() or principal.subject or "operator"
 
         if not (row.risk_tier_suggested or "").strip():
             row.risk_tier_suggested = row.risk_tier or "medium"
@@ -746,7 +759,7 @@ def create_app(
 
     @app.get("/api/telemetry/metrics", dependencies=[Depends(require_viewer)])
     def telemetry_metrics(
-        window_days: Optional[int] = Query(default=None),
+        window_days: Optional[int] = Query(default=None, ge=0, le=365),
         db: Session = Depends(_db_dep),
     ) -> Dict[str, Any]:
         cfg = settings_override or get_settings()
@@ -941,19 +954,38 @@ def create_app(
         avg_tps_raw = tps_q.scalar()
         avg_tps = round(float(avg_tps_raw), 1) if avg_tps_raw is not None else None
 
-        ttft_q = db.query(AgentTelemetry.ttft_ms, AgentTelemetry.attributes_json).filter(
-            AgentTelemetry.ttft_ms > 0
-        )
-        if cutoff is not None:
-            ttft_q = ttft_q.filter(AgentTelemetry.timestamp_start >= cutoff)
-        measured_ttfts: List[float] = []
-        for ttft_val, attrs_val in ttft_q.all():
-            attrs_dict = attrs_val if isinstance(attrs_val, dict) else {}
-            if not bool(attrs_dict.get("truvanai.ttft_estimated", False)):
-                measured_ttfts.append(float(ttft_val))
-        avg_measured_ttft_ms = (
-            round(sum(measured_ttfts) / len(measured_ttfts), 1) if measured_ttfts else None
-        )
+        bind = db.get_bind()
+        dialect_name = bind.dialect.name if bind is not None else ""
+        if dialect_name == "postgresql":
+            pg_ttft_q = db.query(func.avg(AgentTelemetry.ttft_ms)).filter(
+                AgentTelemetry.ttft_ms > 0,
+                func.coalesce(
+                    AgentTelemetry.attributes_json["truvanai.ttft_estimated"].as_boolean(),
+                    False,
+                ).is_(False),
+            )
+            if cutoff is not None:
+                pg_ttft_q = pg_ttft_q.filter(AgentTelemetry.timestamp_start >= cutoff)
+            avg_ttft_raw = pg_ttft_q.scalar()
+            avg_measured_ttft_ms = (
+                round(float(avg_ttft_raw), 1) if avg_ttft_raw is not None else None
+            )
+        else:
+            ttft_q = db.query(AgentTelemetry.ttft_ms, AgentTelemetry.attributes_json).filter(
+                AgentTelemetry.ttft_ms > 0
+            )
+            if cutoff is not None:
+                ttft_q = ttft_q.filter(AgentTelemetry.timestamp_start >= cutoff)
+            ttft_sum = 0.0
+            ttft_count = 0
+            for ttft_val, attrs_val in ttft_q.yield_per(500):
+                attrs_dict = attrs_val if isinstance(attrs_val, dict) else {}
+                if not bool(attrs_dict.get("truvanai.ttft_estimated", False)):
+                    ttft_sum += float(ttft_val)
+                    ttft_count += 1
+            avg_measured_ttft_ms = (
+                round(ttft_sum / ttft_count, 1) if ttft_count else None
+            )
 
         summary = {
             "total_traces": len(trace_rollup_rows),
@@ -1002,6 +1034,7 @@ def create_app(
                     AIRegistry.business_unit,
                     AIRegistry.is_agent,
                     AIRegistry.risk_tier,
+                    AIRegistry.risk_tier_confirmed,
                     AIRegistry.current_model,
                     AIRegistry.recommended_model,
                     AIRegistry.estimated_cost_savings_pct,
@@ -1052,7 +1085,7 @@ def create_app(
                     "name": r.name,
                     "business_unit": r.business_unit,
                     "is_agent": r.is_agent,
-                    "risk_tier": r.risk_tier,
+                    "risk_tier": r.risk_tier_confirmed or r.risk_tier,
                     "current_model": r.current_model,
                     "recommended_model": r.recommended_model,
                     "estimated_cost_savings_pct": savings_pct,
@@ -1145,7 +1178,8 @@ def create_app(
             raw_bytes = getattr(request, "_body", b"")
             payload = EventBridgeEnvelopeIn.model_validate_json(raw_bytes)
         except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Invalid EventBridge payload: {exc}") from exc
+            logger.warning("Invalid EventBridge payload: %s", exc)
+            raise HTTPException(status_code=422, detail="Invalid EventBridge payload") from exc
         tracer, provider = _get_app_tracer("truvanai-eventbridge", factory)
         try:
             return process_eventbridge_event(
@@ -1221,18 +1255,39 @@ def create_app(
         provider: Any,
         factory: sessionmaker[Session] | Callable[[], Session],
     ) -> JSONResponse:
-        job_id = str(uuid.uuid4())
-        created_at = datetime.now(timezone.utc)
-        with factory() as db:
-            db.add(
-                BackgroundJob(
-                    job_id=job_id,
-                    job_type=job_type,
-                    status="queued",
-                    created_at=created_at,
+        with job_enqueue_lock:
+            with factory() as db:
+                existing = (
+                    db.query(BackgroundJob)
+                    .filter(
+                        BackgroundJob.job_type == job_type,
+                        BackgroundJob.status.in_(("queued", "running")),
+                    )
+                    .order_by(BackgroundJob.created_at.desc())
+                    .first()
                 )
-            )
-            db.commit()
+                if existing is not None:
+                    return JSONResponse(
+                        status_code=202,
+                        content={
+                            "job_id": existing.job_id,
+                            "job_type": existing.job_type,
+                            "status": existing.status,
+                            "created_at": existing.created_at.isoformat() if existing.created_at else "",
+                            "deduplicated": True,
+                        },
+                    )
+                job_id = str(uuid.uuid4())
+                created_at = datetime.now(timezone.utc)
+                db.add(
+                    BackgroundJob(
+                        job_id=job_id,
+                        job_type=job_type,
+                        status="queued",
+                        created_at=created_at,
+                    )
+                )
+                db.commit()
 
         def _worker() -> None:
             try:

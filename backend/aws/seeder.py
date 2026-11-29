@@ -211,7 +211,19 @@ def _seed_shadow_ai_edge_cases(
             for attempt in range(4):
                 try:
                     try:
-                        lam.get_function(FunctionName=fn_name)
+                        fn_info = lam.get_function(FunctionName=fn_name)
+                        fn_tags = fn_info.get("Tags")
+                        if fn_tags is None:
+                            fn_arn = (fn_info.get("Configuration") or {}).get(
+                                "FunctionArn",
+                                f"arn:aws:lambda:{region}:{account_id}:function:{fn_name}",
+                            )
+                            fn_tags = lam.list_tags(Resource=fn_arn).get("Tags") or {}
+                        if (fn_tags or {}).get("ManagedBy") != "TruvanAI-Demo":
+                            warnings.append(
+                                f"Shadow Lambda {fn_name} exists without ManagedBy=TruvanAI-Demo; skipping overwrite"
+                            )
+                            break
                         lam.update_function_configuration(
                             FunctionName=fn_name,
                             Role=billing_role_arn,
@@ -306,17 +318,29 @@ def _seed_shadow_ai_edge_cases(
                 type="STANDARD",
                 tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
             )
+            summary["step_functions"].append(SHADOW_SFN_NAME)
         except ClientError as s_exc:
             if s_exc.response.get("Error", {}).get("Code") == "StateMachineAlreadyExists":
                 sm_arn = f"arn:aws:states:{region}:{account_id}:stateMachine:{SHADOW_SFN_NAME}"
-                sfn.update_state_machine(
-                    stateMachineArn=sm_arn,
-                    definition=asl_def,
-                    roleArn=billing_role_arn,
+                sfn_tags = sfn.list_tags_for_resource(resourceArn=sm_arn).get("tags", [])
+                has_demo_tag = any(
+                    (t.get("key") if "key" in t else t.get("Key")) == "ManagedBy"
+                    and (t.get("value") if "value" in t else t.get("Value")) == "TruvanAI-Demo"
+                    for t in sfn_tags
                 )
+                if not has_demo_tag:
+                    warnings.append(
+                        f"Shadow StepFunction {SHADOW_SFN_NAME} exists without ManagedBy=TruvanAI-Demo; skipping overwrite"
+                    )
+                else:
+                    sfn.update_state_machine(
+                        stateMachineArn=sm_arn,
+                        definition=asl_def,
+                        roleArn=billing_role_arn,
+                    )
+                    summary["step_functions"].append(SHADOW_SFN_NAME)
             else:
                 raise
-        summary["step_functions"].append(SHADOW_SFN_NAME)
     except ClientError as exc:
         warnings.append(
             f"Shadow StepFunctions seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
@@ -495,6 +519,10 @@ def _put_and_tag_ssm_param(
 def seed_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
     """Provision S3 objects, SSM parameters (/config & /governance), CloudWatch logs, and convention-free Shadow AI edge cases."""
     cfg = settings or get_settings()
+    if cfg.is_production or not cfg.effective_allow_seed:
+        raise RuntimeError(
+            "AWS estate seeding is blocked when TRUVANAI_ENV=production or allow_seed is disabled."
+        )
     region = cfg.effective_aws_region
 
     session = build_boto_session(cfg)

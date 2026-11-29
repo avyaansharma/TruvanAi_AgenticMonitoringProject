@@ -51,6 +51,9 @@ def load_dotenv_export_aware(env_path: Path | str = ".env", override: bool = Fal
     return loaded
 
 
+_DEV_ENVS = frozenset({"development", "dev", "local", "test"})
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment / .env."""
 
@@ -95,8 +98,8 @@ class Settings(BaseSettings):
 
     @property
     def is_production(self) -> bool:
-        """Return True when TRUVANAI_ENV is set to 'production'."""
-        return self.truvanai_env.strip().lower() == "production"
+        """Return True for all environments except explicit local/dev/test names."""
+        return self.truvanai_env.strip().lower() not in _DEV_ENVS
 
     @property
     def effective_enable_docs(self) -> bool:

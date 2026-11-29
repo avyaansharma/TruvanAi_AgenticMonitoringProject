@@ -354,11 +354,12 @@ def _extract_resource_evidence(
 
     if event_name == "PutParameter":
         pname = str(req.get("name") or "")
+        if not pname.startswith("/truvanai/ai-workloads/"):
+            return _slugify(pname.strip("/").replace("/", "-") or "ssm-param"), "ignored", None
         wkey = ""
-        if pname.startswith("/truvanai/ai-workloads/"):
-            segs = pname.split("/")
-            if len(segs) >= 4:
-                wkey = segs[3]
+        segs = pname.split("/")
+        if len(segs) >= 4:
+            wkey = segs[3]
         if not wkey:
             wkey = _slugify(pname.strip("/").replace("/", "-"))
         raw_val = req.get("value")
@@ -428,18 +429,48 @@ def process_eventbridge_event(
     trace_id_hex = ""
 
     with session_factory() as dedup_db:
-        existing_ev = (
-            dedup_db.query(AWSGovernanceEvent)
-            .filter(AWSGovernanceEvent.event_id == event_id)
-            .first()
+        dialect_name = dedup_db.bind.dialect.name if dedup_db.bind is not None else "sqlite"
+        if dialect_name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+        else:
+            from sqlalchemy.dialects.sqlite import insert as dialect_insert
+
+        claim_stmt = (
+            dialect_insert(AWSGovernanceEvent)
+            .values(
+                event_id=event_id,
+                event_time=event_time,
+                event_source=event_source,
+                event_name=event_name,
+                aws_region=region,
+                aws_account_id=account_id,
+                actor_arn=actor_arn,
+                resource_key="",
+                system_id=None,
+                action_taken="pending",
+                status="processing",
+                trace_id="",
+                raw_detail_json={
+                    "eventName": event_name,
+                    "eventSource": event_source,
+                },
+            )
+            .on_conflict_do_nothing(index_elements=["event_id"])
         )
-        if existing_ev is not None:
+        claim_res = dedup_db.execute(claim_stmt)
+        dedup_db.commit()
+        if (claim_res.rowcount or 0) == 0:
+            existing_ev = (
+                dedup_db.query(AWSGovernanceEvent)
+                .filter(AWSGovernanceEvent.event_id == event_id)
+                .first()
+            )
             return {
                 "status": "duplicate_ignored",
-                "event_id": existing_ev.event_id,
-                "action_taken": existing_ev.action_taken,
-                "resource_key": existing_ev.resource_key,
-                "trace_id": existing_ev.trace_id,
+                "event_id": event_id,
+                "action_taken": existing_ev.action_taken if existing_ev else "pending",
+                "resource_key": existing_ev.resource_key if existing_ev else "",
+                "trace_id": existing_ev.trace_id if existing_ev else "",
             }
 
     with tracer.start_as_current_span(
@@ -622,14 +653,36 @@ def process_eventbridge_event(
                     estimated_cost_savings_pct=float(classified["estimated_cost_savings_pct"]),
                     task_complexity_tier=classified["task_complexity_tier"],
                 )
+                if existing is not None and existing.discovery_source == "s3_manifest":
+                    record_data["owner_email"] = existing.owner_email or record_data["owner_email"]
+                    record_data["business_unit"] = existing.business_unit or record_data["business_unit"]
+                    record_data["impact_assessment_status"] = (
+                        existing.impact_assessment_status or record_data["impact_assessment_status"]
+                    )
+                    record_data["human_oversight_mechanism"] = (
+                        existing.human_oversight_mechanism or record_data["human_oversight_mechanism"]
+                    )
+                    record_data["discovery_source"] = existing.discovery_source
+
                 dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
                 if dialect_name == "postgresql":
                     from sqlalchemy.dialects.postgresql import insert as dialect_insert
                 else:
                     from sqlalchemy.dialects.sqlite import insert as dialect_insert
 
+                _attestation_preserve_cols = frozenset(
+                    {
+                        "system_id",
+                        "workload_key",
+                        "risk_tier_confirmed",
+                        "eu_ai_act_confirmed",
+                        "confirmed_by",
+                        "confirmed_at",
+                        "attestation_notes",
+                    }
+                )
                 update_cols = {
-                    k: v for k, v in record_data.items() if k not in ("system_id", "workload_key")
+                    k: v for k, v in record_data.items() if k not in _attestation_preserve_cols
                 }
                 stmt = dialect_insert(AIRegistry).values(**record_data).on_conflict_do_update(
                     index_elements=["workload_key"],
@@ -649,26 +702,22 @@ def process_eventbridge_event(
                     "discovery_source": record_data["discovery_source"],
                 }
 
-            ev_record = AWSGovernanceEvent(
-                event_id=event_id,
-                event_time=event_time,
-                event_source=event_source,
-                event_name=event_name,
-                aws_region=region,
-                aws_account_id=account_id,
-                actor_arn=actor_arn,
-                resource_key=wkey,
-                system_id=affected_system_id,
-                action_taken=action_taken,
-                status=status_str,
-                trace_id=trace_id_hex,
-                raw_detail_json={
-                    "eventName": event_name,
-                    "eventSource": event_source,
-                    "resource_key": wkey,
-                },
+            db.query(AWSGovernanceEvent).filter(
+                AWSGovernanceEvent.event_id == event_id
+            ).update(
+                {
+                    AWSGovernanceEvent.resource_key: wkey,
+                    AWSGovernanceEvent.system_id: affected_system_id,
+                    AWSGovernanceEvent.action_taken: action_taken,
+                    AWSGovernanceEvent.status: status_str,
+                    AWSGovernanceEvent.trace_id: trace_id_hex,
+                    AWSGovernanceEvent.raw_detail_json: {
+                        "eventName": event_name,
+                        "eventSource": event_source,
+                        "resource_key": wkey,
+                    },
+                }
             )
-            db.merge(ev_record)
             db.commit()
 
             root_span.set_attribute("truvanai.resource_key", wkey)
@@ -702,6 +751,18 @@ def process_eventbridge_event(
             }
         except Exception as exc:
             db.rollback()
+            try:
+                db.query(AWSGovernanceEvent).filter(
+                    AWSGovernanceEvent.event_id == event_id
+                ).update(
+                    {
+                        AWSGovernanceEvent.status: "error",
+                        AWSGovernanceEvent.action_taken: "error",
+                    }
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
             root_span.set_status(Status(StatusCode.ERROR, str(exc)))
             raise
         finally:
