@@ -456,10 +456,11 @@ def process_eventbridge_event(
                 },
             )
             .on_conflict_do_nothing(index_elements=["event_id"])
+            .returning(AWSGovernanceEvent.event_id)
         )
-        claim_res = dedup_db.execute(claim_stmt)
+        claimed_id = dedup_db.execute(claim_stmt).scalar_one_or_none()
         dedup_db.commit()
-        if (claim_res.rowcount or 0) == 0:
+        if claimed_id is None:
             existing_ev = (
                 dedup_db.query(AWSGovernanceEvent)
                 .filter(AWSGovernanceEvent.event_id == event_id)
