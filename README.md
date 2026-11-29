@@ -125,4 +125,4 @@ truvanai/
 - **Local Docker Stack**: `docker compose up --build` (boots `postgres:16` → `migrate` → `api` on `:8000`).
 - **Backend Lint & Tests**: `ruff check backend tests scripts` and `pytest -q` (`107` tests).
 - **Frontend Checks**: In `frontend/`, `npm run typecheck && npm test && npm run build` (`13` Vitest tests).
-- **Production Deployment**: See [build_guide.md](build_guide.md) and [infra/terraform/README.md](infra/terraform/README.md).
+- **Production Deployment**: See [infra/terraform/README.md](infra/terraform/README.md).
