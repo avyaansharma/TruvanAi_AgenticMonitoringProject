@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import case, func, inspect, or_
-from sqlalchemy.orm import Session, defer, load_only, sessionmaker
+from sqlalchemy.orm import Session, load_only, sessionmaker
 
 from backend.agents.crawler_agent import run_crawler_agent
 from backend.agents.observability_agent import run_observability_agent
