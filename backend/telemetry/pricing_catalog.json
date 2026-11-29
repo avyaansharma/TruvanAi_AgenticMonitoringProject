@@ -1,0 +1,162 @@
+{
+  "catalog_version": "2026-11-28",
+  "effective_date": "2026-11-28",
+  "currency": "USD",
+  "unit": "per_1m_tokens",
+  "models": {
+    "claude-3-opus": {
+      "input_per_1m": 15.0,
+      "output_per_1m": 75.0,
+      "zero_cost": false,
+      "source": "Anthropic published API pricing",
+      "rubric_featured": true
+    },
+    "claude-sonnet-4": {
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "zero_cost": false,
+      "source": "Anthropic published API pricing",
+      "rubric_featured": false
+    },
+    "claude-3-7-sonnet": {
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "zero_cost": false,
+      "source": "Anthropic published API pricing",
+      "rubric_featured": false
+    },
+    "claude-3-5-sonnet": {
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "zero_cost": false,
+      "source": "Anthropic published API pricing",
+      "rubric_featured": true
+    },
+    "claude-3-5-haiku": {
+      "input_per_1m": 0.8,
+      "output_per_1m": 4.0,
+      "zero_cost": false,
+      "source": "Anthropic published API pricing",
+      "rubric_featured": false
+    },
+    "gpt-4.1": {
+      "input_per_1m": 2.0,
+      "output_per_1m": 8.0,
+      "zero_cost": false,
+      "source": "OpenAI published API pricing",
+      "rubric_featured": false
+    },
+    "gpt-4.1-mini": {
+      "input_per_1m": 0.4,
+      "output_per_1m": 1.6,
+      "zero_cost": false,
+      "source": "OpenAI published API pricing",
+      "rubric_featured": false
+    },
+    "gpt-4.1-nano": {
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.4,
+      "zero_cost": false,
+      "source": "OpenAI published API pricing",
+      "rubric_featured": false
+    },
+    "gpt-4o": {
+      "input_per_1m": 2.5,
+      "output_per_1m": 10.0,
+      "zero_cost": false,
+      "source": "OpenAI published API pricing",
+      "rubric_featured": true
+    },
+    "gpt-4o-mini": {
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "zero_cost": false,
+      "source": "OpenAI published API pricing",
+      "rubric_featured": false
+    },
+    "gemini-3.8-flash": {
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "zero_cost": false,
+      "source": "Google Gemini API pricing",
+      "rubric_featured": false
+    },
+    "gemini-3.5-flash": {
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "zero_cost": false,
+      "source": "Google Gemini API pricing",
+      "rubric_featured": true
+    },
+    "gemini-3.5-flash-lite": {
+      "input_per_1m": 0.075,
+      "output_per_1m": 0.3,
+      "zero_cost": false,
+      "source": "Google Gemini API pricing",
+      "rubric_featured": true
+    },
+    "gemini-3.1-flash-lite": {
+      "input_per_1m": 0.075,
+      "output_per_1m": 0.3,
+      "zero_cost": false,
+      "source": "Google Gemini API pricing",
+      "rubric_featured": false
+    },
+    "amazon.nova-pro": {
+      "input_per_1m": 0.8,
+      "output_per_1m": 3.2,
+      "zero_cost": false,
+      "source": "AWS Bedrock published pricing",
+      "rubric_featured": true
+    },
+    "amazon.nova-lite": {
+      "input_per_1m": 0.06,
+      "output_per_1m": 0.24,
+      "zero_cost": false,
+      "source": "AWS Bedrock published pricing",
+      "rubric_featured": true
+    },
+    "amazon.titan-embed-text-v2": {
+      "input_per_1m": 0.02,
+      "output_per_1m": 0.0,
+      "zero_cost": false,
+      "source": "AWS Bedrock published pricing",
+      "rubric_featured": false
+    },
+    "llama-3.1-70b": {
+      "input_per_1m": 0.72,
+      "output_per_1m": 0.72,
+      "zero_cost": false,
+      "source": "AWS Bedrock published pricing",
+      "rubric_featured": false
+    },
+    "xgboost-v2.1": {
+      "input_per_1m": 0.0,
+      "output_per_1m": 0.0,
+      "zero_cost": true,
+      "source": "Non-token classical ML model",
+      "rubric_featured": false
+    },
+    "lightgbm-v4.2": {
+      "input_per_1m": 0.0,
+      "output_per_1m": 0.0,
+      "zero_cost": true,
+      "source": "Non-token classical ML model",
+      "rubric_featured": false
+    },
+    "prophet-arima-ensemble": {
+      "input_per_1m": 0.0,
+      "output_per_1m": 0.0,
+      "zero_cost": true,
+      "source": "Non-token statistical forecasting model",
+      "rubric_featured": false
+    },
+    "heuristic": {
+      "input_per_1m": 0.0,
+      "output_per_1m": 0.0,
+      "zero_cost": true,
+      "source": "Deterministic heuristic fallback (zero LLM tokens)",
+      "rubric_featured": false
+    }
+  }
+}

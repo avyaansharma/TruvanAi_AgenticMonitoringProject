@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-truvanai}
+    ports:
+      - "5432:5432"
+    volumes:
+      - truvanai_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-truvanai}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "scripts/migrate.py"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-truvanai}
+      TRUVANAI_DB_SSLMODE: ${TRUVANAI_DB_SSLMODE:-disable}
+      TRUVANAI_ENV: ${TRUVANAI_ENV:-development}
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["uvicorn", "backend.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-truvanai}
+      TRUVANAI_DB_SSLMODE: ${TRUVANAI_DB_SSLMODE:-disable}
+      TRUVANAI_AUTO_MIGRATE: "false"
+      TRUVANAI_ENV: ${TRUVANAI_ENV:-development}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-ap-southeast-2}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      TRUVANAI_ACTION_TOKEN: ${TRUVANAI_ACTION_TOKEN:-}
+      TRUVANAI_EVENTBRIDGE_SECRET: ${TRUVANAI_EVENTBRIDGE_SECRET:-}
+      TRUVANAI_CORS_ORIGINS: ${TRUVANAI_CORS_ORIGINS:-http://localhost:5173}
+    restart: unless-stopped
+
+volumes:
+  truvanai_pgdata:
