@@ -255,8 +255,6 @@ export function RegistryPage({
       "ISO 42001 Score",
       "Controls Passing",
       "Compliance Gaps",
-      "Classification Source",
-      "Assessment Basis",
     ];
     const rows = filtered.map((s) => {
       const matrix = Object.values(s.iso42001_controls_matrix || {});
@@ -297,8 +295,6 @@ export function RegistryPage({
         s.compliance_score,
         controlsSummary,
         s.compliance_gaps.length,
-        s.classification_source,
-        "Automated evidence signal — not legal advice",
       ];
     });
     const csv = [headers, ...rows]
