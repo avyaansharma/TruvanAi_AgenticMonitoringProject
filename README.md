@@ -30,14 +30,21 @@ flowchart LR
         SSM["SSM Parameter Store\n(/truvanai/ai-workloads/*)"]
         CW["CloudWatch Logs\n(Bedrock, Route53 Egress, App Logs)"]
         Live["Live AWS APIs\n(Lambda, ECS, Step Functions, IAM)"]
-        EB["EventBridge Rule\n(CloudTrail AI Events + SQS DLQ)"]
+        EB["EventBridge Rule\n(CloudTrail AI Events)"]
+        DLQ["SQS Dead-Letter Queue\n(14-day retention)"]
     end
 
-    subgraph S2["2 · ECS Fargate Runtime (Private VPC Subnets)"]
+    subgraph S2["2 · ECS Fargate & VPC Networking (Private Subnets)"]
         API["FastAPI Backend (:8000)\n(Auth/RBAC, ?async=true Jobs,\nSQL Rollups, Webhook Receiver)"]
         Crawler["Discovery Crawler Agent\n(ThreadPool, ETag/SHA-256 Cache,\nMicro-Batched Gemini batch=5)"]
         Observer["Observability Agent\n(OTel BatchSpanProcessor,\nWatermarks, Anomaly Detection)"]
+        Migrate["One-Off ECS Migration Task\n(scripts/migrate.py)"]
         SM["AWS Secrets Manager\n(DB URL, Action & Webhook Tokens)"]
+        NAT["NAT Gateway\n(Private Egress)"]
+    end
+
+    subgraph Ext["External LLM"]
+        Gemini["Google Gemini API\n(gemini-3.5-flash-lite)"]
     end
 
     subgraph S3_DB["3 · VPC-Private Data Tier"]
@@ -52,11 +59,27 @@ flowchart LR
 
     S3 & SSM & CW & Live --> Crawler
     S3 & CW --> Observer
-    EB -->|"API Destination\n(X-TruvanAI-EventBridge-Secret)"| CF
+    EB -->|"POST /api/events/aws-eventbridge"| CF
+    EB -.->|"After 3 failed retries"| DLQ
     SM -.->|"Runtime Injection"| API
+    SM -.->|"DB URL"| Migrate
     Crawler & Observer <--> API
+    Crawler & Observer -->|"HTTPS"| NAT --> Gemini
+    Migrate -->|"Out-of-Band DDL (5432)"| RDS
     API <-->|"SSL/TLS (5432)"| RDS
     API <--> ALB <--> CF <-->|"HTTPS + Bearer Auth"| UI
+
+    classDef aws fill:#fef3c7,stroke:#d97706,color:#78350f,stroke-width:1.5px;
+    classDef compute fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e,stroke-width:1.5px;
+    classDef db fill:#dcfce7,stroke:#16a34a,color:#14532d,stroke-width:1.5px;
+    classDef edge fill:#f3e8ff,stroke:#9333ea,color:#581c87,stroke-width:1.5px;
+    classDef ext fill:#ffe4e6,stroke:#e11d48,color:#881337,stroke-width:1.5px;
+
+    class S3,SSM,CW,Live,EB,DLQ aws;
+    class API,Crawler,Observer,Migrate,SM,NAT compute;
+    class RDS db;
+    class ALB,CF,UI edge;
+    class Gemini ext;
 ```
 
 ### How the Layers Work Together
