@@ -954,38 +954,21 @@ def create_app(
         avg_tps_raw = tps_q.scalar()
         avg_tps = round(float(avg_tps_raw), 1) if avg_tps_raw is not None else None
 
-        bind = db.get_bind()
-        dialect_name = bind.dialect.name if bind is not None else ""
-        if dialect_name == "postgresql":
-            pg_ttft_q = db.query(func.avg(AgentTelemetry.ttft_ms)).filter(
-                AgentTelemetry.ttft_ms > 0,
-                func.coalesce(
-                    AgentTelemetry.attributes_json["truvanai.ttft_estimated"].as_boolean(),
-                    False,
-                ).is_(False),
-            )
-            if cutoff is not None:
-                pg_ttft_q = pg_ttft_q.filter(AgentTelemetry.timestamp_start >= cutoff)
-            avg_ttft_raw = pg_ttft_q.scalar()
-            avg_measured_ttft_ms = (
-                round(float(avg_ttft_raw), 1) if avg_ttft_raw is not None else None
-            )
-        else:
-            ttft_q = db.query(AgentTelemetry.ttft_ms, AgentTelemetry.attributes_json).filter(
-                AgentTelemetry.ttft_ms > 0
-            )
-            if cutoff is not None:
-                ttft_q = ttft_q.filter(AgentTelemetry.timestamp_start >= cutoff)
-            ttft_sum = 0.0
-            ttft_count = 0
-            for ttft_val, attrs_val in ttft_q.yield_per(500):
-                attrs_dict = attrs_val if isinstance(attrs_val, dict) else {}
-                if not bool(attrs_dict.get("truvanai.ttft_estimated", False)):
-                    ttft_sum += float(ttft_val)
-                    ttft_count += 1
-            avg_measured_ttft_ms = (
-                round(ttft_sum / ttft_count, 1) if ttft_count else None
-            )
+        ttft_q = db.query(AgentTelemetry.ttft_ms, AgentTelemetry.attributes_json).filter(
+            AgentTelemetry.ttft_ms > 0
+        )
+        if cutoff is not None:
+            ttft_q = ttft_q.filter(AgentTelemetry.timestamp_start >= cutoff)
+        ttft_sum = 0.0
+        ttft_count = 0
+        for ttft_val, attrs_val in ttft_q.yield_per(500):
+            attrs_dict = attrs_val if isinstance(attrs_val, dict) else {}
+            if not bool(attrs_dict.get("truvanai.ttft_estimated", False)):
+                ttft_sum += float(ttft_val)
+                ttft_count += 1
+        avg_measured_ttft_ms = (
+            round(ttft_sum / ttft_count, 1) if ttft_count else None
+        )
 
         summary = {
             "total_traces": len(trace_rollup_rows),
