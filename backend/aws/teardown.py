@@ -7,6 +7,19 @@ from typing import Any, Dict, List
 from botocore.exceptions import ClientError
 
 from backend.aws.seeder import (
+    HARD_MODE_CUSTOMER_POLICY_NAME,
+    HARD_MODE_CW_DECOY_LOG_GROUP,
+    HARD_MODE_ECS_DECOY_FAMILY,
+    HARD_MODE_IAM_ROLES,
+    HARD_MODE_IAM_USER,
+    HARD_MODE_LAYER_NAME,
+    HARD_MODE_NAME_TRAP_LAMBDA,
+    HARD_MODE_PHASE_C_ECS,
+    HARD_MODE_PHASE_C_LAMBDAS,
+    HARD_MODE_PHASE_C_ROLES,
+    HARD_MODE_PHASE_C_SFNS,
+    HARD_MODE_PLAIN_LAMBDAS,
+    HARD_MODE_PLAIN_ROLE,
     SHADOW_CW_LOG_GROUPS,
     SHADOW_ECS_FAMILY,
     SHADOW_IAM_ROLES,
@@ -161,7 +174,23 @@ def teardown_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
 
     try:
         lam = session.client("lambda", region_name=region)
-        for fn_name in SHADOW_LAMBDA_NAMES:
+        all_demo_lambdas = (
+            list(SHADOW_LAMBDA_NAMES)
+            + list(HARD_MODE_PLAIN_LAMBDAS)
+            + [HARD_MODE_NAME_TRAP_LAMBDA]
+            + list(HARD_MODE_PHASE_C_LAMBDAS)
+        )
+        # Also include any scale-svc-* Lambdas tagged ManagedBy=TruvanAI-Demo
+        try:
+            paginator = lam.get_paginator("list_functions")
+            for page in paginator.paginate():
+                for fn in page.get("Functions", []):
+                    fname = fn.get("FunctionName", "")
+                    if fname.startswith("scale-svc-") and fname not in all_demo_lambdas:
+                        all_demo_lambdas.append(fname)
+        except (ClientError, AttributeError):
+            pass
+        for fn_name in all_demo_lambdas:
             try:
                 fn_arn = f"arn:aws:lambda:{region}:{region_acct}:function:{fn_name}"
                 fn_tags = lam.list_tags(Resource=fn_arn).get("Tags") or {}
@@ -175,47 +204,73 @@ def teardown_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
             except ClientError as exc:
                 if exc.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
                     warnings.append(f"Lambda teardown warning ({fn_name}): {exc}")
+
+        # Delete demo Lambda layer versions (common-libs-v3)
+        try:
+            lv_resp = lam.list_layer_versions(LayerName=HARD_MODE_LAYER_NAME)
+            for lv in lv_resp.get("LayerVersions", []):
+                lam.delete_layer_version(
+                    LayerName=HARD_MODE_LAYER_NAME,
+                    VersionNumber=lv["Version"],
+                )
+                deleted_shadow_resources["layer_versions"] = (
+                    deleted_shadow_resources.get("layer_versions", 0) + 1
+                )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
+                warnings.append(f"Lambda layer teardown warning: {exc}")
+        except AttributeError:
+            pass
     except ClientError as exc:
         warnings.append(f"Lambda teardown warning: {exc}")
 
     try:
         sfn = session.client("stepfunctions", region_name=region)
-        sm_arn = f"arn:aws:states:{region}:{region_acct}:stateMachine:{SHADOW_SFN_NAME}"
-        try:
-            sfn.describe_state_machine(stateMachineArn=sm_arn)
-            sfn_tags = sfn.list_tags_for_resource(resourceArn=sm_arn).get("tags", [])
-            if not _has_demo_tag(sfn_tags):
-                warnings.append(
-                    f"StepFunction {SHADOW_SFN_NAME} is missing ManagedBy=TruvanAI-Demo tag; skipping deletion."
-                )
-            else:
-                sfn.delete_state_machine(stateMachineArn=sm_arn)
-                deleted_shadow_resources["step_functions"] += 1
-        except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "StateMachineDoesNotExist":
-                warnings.append(f"StepFunctions teardown warning: {exc}")
+        for sfn_name in [SHADOW_SFN_NAME] + list(HARD_MODE_PHASE_C_SFNS):
+            sm_arn = f"arn:aws:states:{region}:{region_acct}:stateMachine:{sfn_name}"
+            try:
+                sfn.describe_state_machine(stateMachineArn=sm_arn)
+                sfn_tags = sfn.list_tags_for_resource(resourceArn=sm_arn).get("tags", [])
+                if not _has_demo_tag(sfn_tags):
+                    warnings.append(
+                        f"StepFunction {sfn_name} is missing ManagedBy=TruvanAI-Demo tag; skipping deletion."
+                    )
+                else:
+                    sfn.delete_state_machine(stateMachineArn=sm_arn)
+                    deleted_shadow_resources["step_functions"] += 1
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") != "StateMachineDoesNotExist":
+                    warnings.append(f"StepFunctions teardown warning ({sfn_name}): {exc}")
     except ClientError as exc:
         warnings.append(f"StepFunctions teardown warning: {exc}")
 
     try:
         ecs = session.client("ecs", region_name=region)
         paginator = ecs.get_paginator("list_task_definitions")
-        for page in paginator.paginate(familyPrefix=SHADOW_ECS_FAMILY):
-            for td_arn in page.get("taskDefinitionArns", []):
-                td_tags = ecs.list_tags_for_resource(resourceArn=td_arn).get("tags", [])
-                if not _has_demo_tag(td_tags):
-                    warnings.append(
-                        f"ECS task definition {td_arn} is missing ManagedBy=TruvanAI-Demo tag; skipping deregistration."
-                    )
-                    continue
-                ecs.deregister_task_definition(taskDefinition=td_arn)
-                deleted_shadow_resources["ecs_task_defs"] += 1
+        for ecs_family in [SHADOW_ECS_FAMILY, HARD_MODE_ECS_DECOY_FAMILY] + list(HARD_MODE_PHASE_C_ECS):
+            for page in paginator.paginate(familyPrefix=ecs_family):
+                for td_arn in page.get("taskDefinitionArns", []):
+                    if f":task-definition/{ecs_family}:" not in td_arn:
+                        continue
+                    td_tags = ecs.list_tags_for_resource(resourceArn=td_arn).get("tags", [])
+                    if not _has_demo_tag(td_tags):
+                        warnings.append(
+                            f"ECS task definition {td_arn} is missing ManagedBy=TruvanAI-Demo tag; skipping deregistration."
+                        )
+                        continue
+                    ecs.deregister_task_definition(taskDefinition=td_arn)
+                    deleted_shadow_resources["ecs_task_defs"] += 1
     except ClientError as exc:
         warnings.append(f"ECS teardown warning: {exc}")
 
     try:
         iam = session.client("iam")
-        for role_name, pol_name in SHADOW_IAM_ROLES.items():
+        all_roles: Dict[str, str | None] = {}
+        all_roles.update(SHADOW_IAM_ROLES)
+        all_roles[HARD_MODE_PLAIN_ROLE] = "PlainLogsOnly"
+        all_roles.update(HARD_MODE_IAM_ROLES)
+        all_roles.update(HARD_MODE_PHASE_C_ROLES)
+        for role_name, pol_name in all_roles.items():
             try:
                 role_tags = iam.list_role_tags(RoleName=role_name).get("Tags", [])
             except ClientError as exc:
@@ -228,19 +283,68 @@ def teardown_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
                 )
                 continue
             try:
-                iam.delete_role_policy(RoleName=role_name, PolicyName=pol_name)
-            except ClientError:
+                attached = iam.list_attached_role_policies(RoleName=role_name).get(
+                    "AttachedPolicies", []
+                )
+                for ap in attached:
+                    iam.detach_role_policy(RoleName=role_name, PolicyArn=ap["PolicyArn"])
+            except (ClientError, AttributeError):
                 pass
+            if pol_name:
+                try:
+                    iam.delete_role_policy(RoleName=role_name, PolicyName=pol_name)
+                except ClientError:
+                    pass
             try:
                 iam.delete_role(RoleName=role_name)
                 deleted_shadow_resources["iam_roles"] += 1
             except ClientError as exc:
                 if exc.response.get("Error", {}).get("Code") != "NoSuchEntity":
                     warnings.append(f"IAM teardown warning ({role_name}): {exc}")
+
+        # Delete customer-managed demo policy
+        try:
+            pol_arn = f"arn:aws:iam::{region_acct}:policy/{HARD_MODE_CUSTOMER_POLICY_NAME}"
+            pol_tags = iam.list_policy_tags(PolicyArn=pol_arn).get("Tags", [])
+            if _has_demo_tag(pol_tags):
+                iam.delete_policy(PolicyArn=pol_arn)
+                deleted_shadow_resources["iam_policies"] = (
+                    deleted_shadow_resources.get("iam_policies", 0) + 1
+                )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "NoSuchEntity":
+                warnings.append(f"IAM policy teardown warning: {exc}")
+        except AttributeError:
+            pass
+
+        # Delete demo IAM user (dev-laptop-shadow)
+        try:
+            user_tags = iam.list_user_tags(UserName=HARD_MODE_IAM_USER).get("Tags", [])
+            if _has_demo_tag(user_tags):
+                iam.delete_user(UserName=HARD_MODE_IAM_USER)
+                deleted_shadow_resources["iam_users"] = (
+                    deleted_shadow_resources.get("iam_users", 0) + 1
+                )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "NoSuchEntity":
+                warnings.append(f"IAM user teardown warning: {exc}")
+        except AttributeError:
+            pass
     except ClientError as exc:
         warnings.append(f"IAM teardown warning: {exc}")
 
-    for lg_name in SHADOW_CW_LOG_GROUPS:
+    extra_cw_groups = list(SHADOW_CW_LOG_GROUPS) + [HARD_MODE_CW_DECOY_LOG_GROUP]
+    try:
+        paginator = logs.get_paginator("describe_log_groups")
+        for page in paginator.paginate(logGroupNamePrefix="/app/scale-svc-"):
+            for lg in page.get("logGroups", []):
+                lg_name = lg["logGroupName"]
+                if lg_name.startswith("/app/scale-svc-") and lg_name not in extra_cw_groups:
+                    extra_cw_groups.append(lg_name)
+    except (ClientError, AttributeError, AssertionError):
+        pass
+
+    for lg_name in extra_cw_groups:
         try:
             lg_arn = f"arn:aws:logs:{region}:{region_acct}:log-group:{lg_name}"
             tag_resp = logs.list_tags_for_resource(resourceArn=lg_arn)
