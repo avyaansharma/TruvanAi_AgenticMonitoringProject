@@ -41,6 +41,31 @@ HARD_MODE_PLAIN_LAMBDAS = ["svc-001", "svc-002", "svc-003", "svc-004"]
 HARD_MODE_NAME_TRAP_LAMBDA = "openai-cost-report-exporter"
 HARD_MODE_ECS_DECOY_FAMILY = "ai-docs-site"
 HARD_MODE_CW_DECOY_LOG_GROUP = "/app/chatbot-faq-content"
+HARD_MODE_LAYER_NAME = "common-libs-v3"
+HARD_MODE_IAM_USER = "dev-laptop-shadow"
+HARD_MODE_CUSTOMER_POLICY_NAME = "TruvanAIDemoBedrockInvokePolicy"
+HARD_MODE_PHASE_C_LAMBDAS = [
+    "fn-8f3a2c",
+    "email-sorter",
+    "order-webhook-processor",
+]
+HARD_MODE_PHASE_C_ROLES = {
+    "truvanai-demo-bedrock-managed-role": None,
+    "truvanai-demo-bedrock-wildcard-role": "BedrockWildcard",
+    "truvanai-demo-customer-policy-role": None,
+    "truvanai-demo-managed-ai-services-role": "ManagedAIServicesOnly",
+    "truvanai-demo-sfn-bedrock-role": "StepFunctionsBedrockInvoke",
+}
+HARD_MODE_PHASE_C_SFNS = [
+    "truvanai-demo-sfn-parallel-bedrock",
+    "truvanai-demo-sfn-agent-loop",
+    "truvanai-demo-sfn-linear-pipeline",
+]
+HARD_MODE_PHASE_C_ECS = [
+    "truvanai-demo-ecs-ssm-secret",
+    "truvanai-demo-ecs-langgraph-worker",
+]
+HARD_MODE_PHASE_C_SSM_SECRET_PARAM = "/truvanai/demo/llm-provider-key"
 HARD_MODE_DNS_LOOKALIKES = [
     "openai.com.",
     "docs.anthropic.com.",
@@ -66,10 +91,16 @@ def demo_tags(as_kv_list: bool = True) -> Any:
     return {"ManagedBy": "TruvanAI-Demo"}
 
 
-def _make_stub_lambda_zip() -> bytes:
+def _make_stub_lambda_zip(
+    handler_source: str | None = None,
+    extra_files: Dict[str, str] | None = None,
+) -> bytes:
     buf = io.BytesIO()
+    src = handler_source or "def handler(event, context):\n    return {'ok': True}\n"
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("lambda_function.py", "def handler(event, context):\n    return {'ok': True}\n")
+        zf.writestr("lambda_function.py", src)
+        for path, content in (extra_files or {}).items():
+            zf.writestr(path, content)
     return buf.getvalue()
 
 
@@ -118,6 +149,7 @@ def _upsert_lambda_function(
     env_vars: Dict[str, str],
     warnings: List[str],
     layers: List[str] | None = None,
+    update_code: bool = False,
 ) -> bool:
     """Create or update a demo Lambda function with IAM-propagation retry."""
     for attempt in range(4):
@@ -145,6 +177,8 @@ def _upsert_lambda_function(
                 if layers is not None:
                     update_kwargs["Layers"] = layers
                 lam.update_function_configuration(**update_kwargs)
+                if update_code:
+                    lam.update_function_code(FunctionName=fn_name, ZipFile=zip_bytes)
             except ClientError as g_exc:
                 if g_exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
                     create_kwargs: Dict[str, Any] = {
@@ -172,6 +206,21 @@ def _upsert_lambda_function(
                 continue
             raise
     return False
+
+
+def _retry_iam_propagation(fn: Any, retry_codes: tuple[str, ...] = ("InvalidParameterValueException", "AccessDeniedException", "ClientException"), attempts: int = 4, delay: float = 4.0) -> Any:
+    """Retry AWS control-plane calls briefly when IAM role propagation lags."""
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            msg = str(exc)
+            is_iam_lag = code in retry_codes or "cannot be assumed" in msg or "is not authorized to perform" in msg or "role defined for the function" in msg
+            if is_iam_lag and attempt < attempts - 1:
+                time.sleep(delay)
+                continue
+            raise
 
 
 def _ensure_iam_role(
@@ -203,6 +252,52 @@ def _ensure_iam_role(
             PolicyDocument=json.dumps(inline_policy_doc),
         )
     return arn
+
+
+def _upsert_step_function(
+    sfn: Any,
+    account_id: str,
+    region: str,
+    name: str,
+    asl_def: str,
+    role_arn: str,
+    warnings: List[str],
+) -> bool:
+    """Create or update a demo Step Functions state machine with IAM-propagation retry."""
+    try:
+        _retry_iam_propagation(
+            lambda: sfn.create_state_machine(
+                name=name,
+                definition=asl_def,
+                roleArn=role_arn,
+                type="STANDARD",
+                tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
+            )
+        )
+        return True
+    except ClientError as s_exc:
+        if s_exc.response.get("Error", {}).get("Code") == "StateMachineAlreadyExists":
+            sm_arn = f"arn:aws:states:{region}:{account_id}:stateMachine:{name}"
+            sfn_tags = sfn.list_tags_for_resource(resourceArn=sm_arn).get("tags", [])
+            has_demo_tag = any(
+                (t.get("key") if "key" in t else t.get("Key")) == "ManagedBy"
+                and (t.get("value") if "value" in t else t.get("Value")) == "TruvanAI-Demo"
+                for t in sfn_tags
+            )
+            if not has_demo_tag:
+                warnings.append(
+                    f"Shadow StepFunction {name} exists without ManagedBy=TruvanAI-Demo; skipping overwrite"
+                )
+                return False
+            _retry_iam_propagation(
+                lambda: sfn.update_state_machine(
+                    stateMachineArn=sm_arn,
+                    definition=asl_def,
+                    roleArn=role_arn,
+                )
+            )
+            return True
+        raise
 
 
 def _seed_shadow_ai_edge_cases(
@@ -360,25 +455,27 @@ def _seed_shadow_ai_edge_cases(
     # 4. Shadow ECS Task Definition (inactive/0 running tasks = $0)
     try:
         ecs = session.client("ecs", region_name=region)
-        ecs.register_task_definition(
-            family=SHADOW_ECS_FAMILY,
-            networkMode="awsvpc",
-            requiresCompatibilities=["FARGATE"],
-            cpu="256",
-            memory="512",
-            taskRoleArn=billing_role_arn,
-            containerDefinitions=[
-                {
-                    "name": "triage-bot",
-                    "image": "public.ecr.aws/docker/library/python:3.11-slim",
-                    "essential": True,
-                    "environment": [
-                        {"name": "ANTHROPIC_API_KEY", "value": "demo-placeholder"},
-                        {"name": "LANGCHAIN_TRACING_V2", "value": "true"},
-                    ],
-                }
-            ],
-            tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
+        _retry_iam_propagation(
+            lambda: ecs.register_task_definition(
+                family=SHADOW_ECS_FAMILY,
+                networkMode="awsvpc",
+                requiresCompatibilities=["FARGATE"],
+                cpu="256",
+                memory="512",
+                taskRoleArn=billing_role_arn,
+                containerDefinitions=[
+                    {
+                        "name": "triage-bot",
+                        "image": "public.ecr.aws/docker/library/python:3.11-slim",
+                        "essential": True,
+                        "environment": [
+                            {"name": "ANTHROPIC_API_KEY", "value": "demo-placeholder"},
+                            {"name": "LANGCHAIN_TRACING_V2", "value": "true"},
+                        ],
+                    }
+                ],
+                tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
+            )
         )
         summary["ecs_task_defs"].append(SHADOW_ECS_FAMILY)
     except ClientError as exc:
@@ -406,37 +503,16 @@ def _seed_shadow_ai_edge_cases(
                 },
             }
         )
-        try:
-            sfn.create_state_machine(
-                name=SHADOW_SFN_NAME,
-                definition=asl_def,
-                roleArn=billing_role_arn,
-                type="STANDARD",
-                tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
-            )
+        if _upsert_step_function(
+            sfn=sfn,
+            account_id=account_id,
+            region=region,
+            name=SHADOW_SFN_NAME,
+            asl_def=asl_def,
+            role_arn=billing_role_arn,
+            warnings=warnings,
+        ):
             summary["step_functions"].append(SHADOW_SFN_NAME)
-        except ClientError as s_exc:
-            if s_exc.response.get("Error", {}).get("Code") == "StateMachineAlreadyExists":
-                sm_arn = f"arn:aws:states:{region}:{account_id}:stateMachine:{SHADOW_SFN_NAME}"
-                sfn_tags = sfn.list_tags_for_resource(resourceArn=sm_arn).get("tags", [])
-                has_demo_tag = any(
-                    (t.get("key") if "key" in t else t.get("Key")) == "ManagedBy"
-                    and (t.get("value") if "value" in t else t.get("Value")) == "TruvanAI-Demo"
-                    for t in sfn_tags
-                )
-                if not has_demo_tag:
-                    warnings.append(
-                        f"Shadow StepFunction {SHADOW_SFN_NAME} exists without ManagedBy=TruvanAI-Demo; skipping overwrite"
-                    )
-                else:
-                    sfn.update_state_machine(
-                        stateMachineArn=sm_arn,
-                        definition=asl_def,
-                        roleArn=billing_role_arn,
-                    )
-                    summary["step_functions"].append(SHADOW_SFN_NAME)
-            else:
-                raise
     except ClientError as exc:
         warnings.append(
             f"Shadow StepFunctions seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
@@ -846,6 +922,155 @@ def _write_ground_truth(
             }
         )
 
+    # Phase C harder positives
+    entries.extend(
+        [
+            {
+                "name": "fn-8f3a2c",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:fn-8f3a2c",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["lambda"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Opaque-named Lambda with only MODEL_NAME=gpt-4o and LLM_BASE_URL",
+            },
+            {
+                "name": "email-sorter",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:email-sorter",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["lambda"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Clean env vars & plain role; handler code calls boto3.client('bedrock-runtime')",
+            },
+            {
+                "name": "order-webhook-processor",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:order-webhook-processor",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["lambda"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Clean name & env vars; attached to common-libs-v3 layer with openai & langchain",
+            },
+            {
+                "name": "truvanai-demo-bedrock-managed-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-bedrock-managed-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "IAM role with AWS-managed AmazonBedrockFullAccess attached",
+            },
+            {
+                "name": "truvanai-demo-bedrock-wildcard-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-bedrock-wildcard-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "IAM role with bedrock:* wildcard inline policy",
+            },
+            {
+                "name": "truvanai-demo-customer-policy-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-customer-policy-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "IAM role with customer-managed TruvanAIDemoBedrockInvokePolicy attached",
+            },
+            {
+                "name": "truvanai-demo-managed-ai-services-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-managed-ai-services-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "IAM role with comprehend, rekognition, and textract permissions",
+            },
+            {
+                "name": "truvanai-demo-sfn-bedrock-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-sfn-bedrock-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Dedicated Step Functions role with bedrock:InvokeModel",
+            },
+            {
+                "name": "truvanai-demo-sfn-parallel-bedrock",
+                "arn": f"arn:aws:states:{region}:{account_id}:stateMachine:truvanai-demo-sfn-parallel-bedrock",
+                "resource_type": "step_function",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["stepfunctions"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Step Function with invokeModel nested inside Parallel state",
+            },
+            {
+                "name": "truvanai-demo-sfn-agent-loop",
+                "arn": f"arn:aws:states:{region}:{account_id}:stateMachine:truvanai-demo-sfn-agent-loop",
+                "resource_type": "step_function",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["stepfunctions"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Step Function with Choice state looping back to bedrock:invokeModel (agentic)",
+            },
+            {
+                "name": "truvanai-demo-sfn-linear-pipeline",
+                "arn": f"arn:aws:states:{region}:{account_id}:stateMachine:truvanai-demo-sfn-linear-pipeline",
+                "resource_type": "step_function",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["stepfunctions"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Fixed linear Step Function pipeline with one model call and no loop",
+            },
+            {
+                "name": "truvanai-demo-ecs-ssm-secret",
+                "arn": f"arn:aws:ecs:{region}:{account_id}:task-definition/truvanai-demo-ecs-ssm-secret",
+                "resource_type": "ecs_task_definition",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["ecs"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "ECS task def passing LLM_PROVIDER_KEY via secrets.valueFrom (SSM ARN)",
+            },
+            {
+                "name": "truvanai-demo-ecs-langgraph-worker",
+                "arn": f"arn:aws:ecs:{region}:{account_id}:task-definition/truvanai-demo-ecs-langgraph-worker",
+                "resource_type": "ecs_task_definition",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["ecs"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "ECS task def with command line naming langgraph (agentic)",
+            },
+        ]
+    )
+
     gt_path = Path(".truvanai") / "ground_truth.json"
     gt_path.parent.mkdir(parents=True, exist_ok=True)
     gt_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
@@ -1098,6 +1323,425 @@ def _seed_hard_mode(
     except ClientError as exc:
         warnings.append(
             f"Hard-mode DNS noise seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
+        )
+
+    # --- Phase C: Harder Positives ---
+    # 6. IAM: AWS-managed policy, wildcard bedrock:*, customer-managed policy, managed AI services, real IAM user
+    sfn_role_arn = f"arn:aws:iam::{account_id}:role/truvanai-demo-sfn-bedrock-role"
+    try:
+        iam = session.client("iam")
+        ec2_trust = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Principal": {"Service": "ec2.amazonaws.com"},
+                    "Action": "sts:AssumeRole",
+                }
+            ],
+        }
+        # (a) AWS-managed AmazonBedrockFullAccess
+        try:
+            _ensure_iam_role(
+                iam=iam,
+                role_name="truvanai-demo-bedrock-managed-role",
+                trust_doc=ec2_trust,
+                description="TruvanAI demo role with AWS-managed AmazonBedrockFullAccess",
+            )
+            iam.attach_role_policy(
+                RoleName="truvanai-demo-bedrock-managed-role",
+                PolicyArn="arn:aws:iam::aws:policy/AmazonBedrockFullAccess",
+            )
+            summary.setdefault("phase_c_iam_roles", []).append("truvanai-demo-bedrock-managed-role")
+        except (ClientError, AttributeError) as exc:
+            warnings.append(f"Hard-mode managed-policy role skipped: {exc}")
+
+        # (b) bedrock:* wildcard inline policy
+        try:
+            _ensure_iam_role(
+                iam=iam,
+                role_name="truvanai-demo-bedrock-wildcard-role",
+                trust_doc=ec2_trust,
+                description="TruvanAI demo role with bedrock:* wildcard",
+                inline_policy_name="BedrockWildcard",
+                inline_policy_doc={
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {"Effect": "Allow", "Action": "bedrock:*", "Resource": "*"}
+                    ],
+                },
+            )
+            summary.setdefault("phase_c_iam_roles", []).append("truvanai-demo-bedrock-wildcard-role")
+        except ClientError as exc:
+            warnings.append(f"Hard-mode wildcard role skipped: {exc}")
+
+        # (c) Customer-managed policy via create_policy + attach_role_policy
+        try:
+            pol_doc = {
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": ["bedrock:InvokeModel", "bedrock:Converse"],
+                        "Resource": "*",
+                    }
+                ],
+            }
+            try:
+                pol_resp = iam.create_policy(
+                    PolicyName=HARD_MODE_CUSTOMER_POLICY_NAME,
+                    PolicyDocument=json.dumps(pol_doc),
+                    Description="TruvanAI demo customer-managed Bedrock policy",
+                    Tags=demo_tags(),
+                )
+                pol_arn = pol_resp["Policy"]["Arn"]
+            except ClientError as p_exc:
+                if p_exc.response.get("Error", {}).get("Code") == "EntityAlreadyExists":
+                    pol_arn = f"arn:aws:iam::{account_id}:policy/{HARD_MODE_CUSTOMER_POLICY_NAME}"
+                else:
+                    raise
+            _ensure_iam_role(
+                iam=iam,
+                role_name="truvanai-demo-customer-policy-role",
+                trust_doc=ec2_trust,
+                description="TruvanAI demo role with customer-managed Bedrock policy",
+            )
+            iam.attach_role_policy(
+                RoleName="truvanai-demo-customer-policy-role",
+                PolicyArn=pol_arn,
+            )
+            summary.setdefault("phase_c_iam_roles", []).append("truvanai-demo-customer-policy-role")
+            summary["customer_policy"] = HARD_MODE_CUSTOMER_POLICY_NAME
+        except (ClientError, AttributeError) as exc:
+            warnings.append(f"Hard-mode customer-policy role skipped: {exc}")
+
+        # (d) Managed AI services via IAM only (comprehend, rekognition, textract)
+        try:
+            _ensure_iam_role(
+                iam=iam,
+                role_name="truvanai-demo-managed-ai-services-role",
+                trust_doc=ec2_trust,
+                description="TruvanAI demo role with Comprehend, Rekognition, and Textract",
+                inline_policy_name="ManagedAIServicesOnly",
+                inline_policy_doc={
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Action": [
+                                "comprehend:DetectSentiment",
+                                "rekognition:DetectLabels",
+                                "textract:AnalyzeDocument",
+                            ],
+                            "Resource": "*",
+                        }
+                    ],
+                },
+            )
+            summary.setdefault("phase_c_iam_roles", []).append("truvanai-demo-managed-ai-services-role")
+        except ClientError as exc:
+            warnings.append(f"Hard-mode managed-AI role skipped: {exc}")
+
+        # (e) Dedicated Step Functions role
+        try:
+            sfn_role_arn = _ensure_iam_role(
+                iam=iam,
+                role_name="truvanai-demo-sfn-bedrock-role",
+                trust_doc={
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Principal": {"Service": "states.amazonaws.com"},
+                            "Action": "sts:AssumeRole",
+                        }
+                    ],
+                },
+                description="TruvanAI demo Step Functions Bedrock invoke role",
+                inline_policy_name="StepFunctionsBedrockInvoke",
+                inline_policy_doc={
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Action": ["bedrock:InvokeModel"],
+                            "Resource": "*",
+                        }
+                    ],
+                },
+            )
+            summary.setdefault("phase_c_iam_roles", []).append("truvanai-demo-sfn-bedrock-role")
+        except ClientError as exc:
+            warnings.append(f"Hard-mode SFN role skipped: {exc}")
+
+        # (f) Real IAM user dev-laptop-shadow (no access keys)
+        try:
+            iam.create_user(UserName=HARD_MODE_IAM_USER, Tags=demo_tags())
+            summary["iam_user"] = HARD_MODE_IAM_USER
+        except ClientError as u_exc:
+            if u_exc.response.get("Error", {}).get("Code") == "EntityAlreadyExists":
+                summary["iam_user"] = HARD_MODE_IAM_USER
+            else:
+                warnings.append(f"Hard-mode IAM user skipped: {u_exc}")
+        except AttributeError as exc:
+            warnings.append(f"Hard-mode IAM user skipped: {exc}")
+    except ClientError as exc:
+        warnings.append(
+            f"Hard-mode Phase C IAM seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
+        )
+
+    # 7. Phase C Lambdas & Layer
+    try:
+        lam = session.client("lambda", region_name=region)
+        stub_zip = _make_stub_lambda_zip()
+
+        # (a) fn-8f3a2c with only MODEL_NAME and LLM_BASE_URL
+        if _upsert_lambda_function(
+            lam=lam,
+            account_id=account_id,
+            region=region,
+            fn_name="fn-8f3a2c",
+            role_arn=plain_role_arn,
+            zip_bytes=stub_zip,
+            description="Internal data processor",
+            env_vars={
+                "MODEL_NAME": "gpt-4o",
+                "LLM_BASE_URL": "https://llm-proxy.internal.example/v1",
+            },
+            warnings=warnings,
+        ):
+            summary.setdefault("phase_c_lambdas", []).append("fn-8f3a2c")
+
+        # (b) email-sorter: clean env vars, handler code calls boto3.client('bedrock-runtime')
+        email_sorter_src = (
+            "import boto3\n\n"
+            "def handler(event, context):\n"
+            "    client = boto3.client('bedrock-runtime')\n"
+            "    return {'ok': True, 'client': str(type(client))}\n"
+        )
+        email_sorter_zip = _make_stub_lambda_zip(handler_source=email_sorter_src)
+        if _upsert_lambda_function(
+            lam=lam,
+            account_id=account_id,
+            region=region,
+            fn_name="email-sorter",
+            role_arn=plain_role_arn,
+            zip_bytes=email_sorter_zip,
+            description="Routes inbound support emails by category",
+            env_vars={"LOG_LEVEL": "INFO", "QUEUE_NAME": "inbox"},
+            warnings=warnings,
+            update_code=True,
+        ):
+            summary.setdefault("phase_c_lambdas", []).append("email-sorter")
+
+        # (c) Lambda layer common-libs-v3 attached to clean-named Lambda order-webhook-processor
+        layer_arn: str | None = None
+        try:
+            existing_versions = lam.list_layer_versions(LayerName=HARD_MODE_LAYER_NAME).get(
+                "LayerVersions", []
+            )
+            if existing_versions:
+                layer_arn = existing_versions[0]["LayerVersionArn"]
+            else:
+                layer_zip = _make_stub_lambda_zip(
+                    extra_files={
+                        "python/openai/__init__.py": "class OpenAI:\n    pass\n",
+                        "python/langchain/__init__.py": "__version__ = '0.3.0'\n",
+                    }
+                )
+                pub_resp = lam.publish_layer_version(
+                    LayerName=HARD_MODE_LAYER_NAME,
+                    Description="Shared internal Python libraries",
+                    Content={"ZipFile": layer_zip},
+                    CompatibleRuntimes=["python3.11"],
+                )
+                layer_arn = pub_resp["LayerVersionArn"]
+            summary["lambda_layer"] = layer_arn
+        except (ClientError, AttributeError) as exc:
+            warnings.append(f"Hard-mode Lambda layer skipped: {exc}")
+
+        if _upsert_lambda_function(
+            lam=lam,
+            account_id=account_id,
+            region=region,
+            fn_name="order-webhook-processor",
+            role_arn=plain_role_arn,
+            zip_bytes=stub_zip,
+            description="Processes order webhooks",
+            env_vars={"LOG_LEVEL": "INFO"},
+            warnings=warnings,
+            layers=[layer_arn] if layer_arn else None,
+        ):
+            summary.setdefault("phase_c_lambdas", []).append("order-webhook-processor")
+    except ClientError as exc:
+        warnings.append(
+            f"Hard-mode Phase C Lambda seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
+        )
+
+    # 8. Phase C Step Functions (Parallel, Choice loop, Linear pipeline)
+    try:
+        sfn = session.client("stepfunctions", region_name=region)
+        sfn_specs = [
+            (
+                "truvanai-demo-sfn-parallel-bedrock",
+                {
+                    "Comment": "Parallel state with nested Bedrock invokeModel",
+                    "StartAt": "RunParallel",
+                    "States": {
+                        "RunParallel": {
+                            "Type": "Parallel",
+                            "Branches": [
+                                {
+                                    "StartAt": "SummarizeBranch",
+                                    "States": {
+                                        "SummarizeBranch": {
+                                            "Type": "Task",
+                                            "Resource": "arn:aws:states:::bedrock:invokeModel",
+                                            "Parameters": {
+                                                "ModelId": "anthropic.claude-3-haiku-20240307-v1:0",
+                                                "Body": {"max_tokens": 256},
+                                            },
+                                            "End": True,
+                                        }
+                                    },
+                                }
+                            ],
+                            "End": True,
+                        }
+                    },
+                },
+            ),
+            (
+                "truvanai-demo-sfn-agent-loop",
+                {
+                    "Comment": "Agentic Choice loop calling Bedrock invokeModel",
+                    "StartAt": "ReasonWithBedrock",
+                    "States": {
+                        "ReasonWithBedrock": {
+                            "Type": "Task",
+                            "Resource": "arn:aws:states:::bedrock:invokeModel",
+                            "Parameters": {
+                                "ModelId": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+                                "Body": {"max_tokens": 512},
+                            },
+                            "Next": "ShouldContinueLoop",
+                        },
+                        "ShouldContinueLoop": {
+                            "Type": "Choice",
+                            "Choices": [
+                                {
+                                    "Variable": "$.done",
+                                    "BooleanEquals": False,
+                                    "Next": "ReasonWithBedrock",
+                                }
+                            ],
+                            "Default": "Finish",
+                        },
+                        "Finish": {"Type": "Succeed"},
+                    },
+                },
+            ),
+            (
+                "truvanai-demo-sfn-linear-pipeline",
+                {
+                    "Comment": "Fixed linear pipeline with one Bedrock call and no loop",
+                    "StartAt": "PrepareInput",
+                    "States": {
+                        "PrepareInput": {"Type": "Pass", "Next": "SingleModelCall"},
+                        "SingleModelCall": {
+                            "Type": "Task",
+                            "Resource": "arn:aws:states:::bedrock:invokeModel",
+                            "Parameters": {
+                                "ModelId": "amazon.nova-pro-v1:0",
+                                "Body": {"max_tokens": 256},
+                            },
+                            "Next": "FormatOutput",
+                        },
+                        "FormatOutput": {"Type": "Pass", "End": True},
+                    },
+                },
+            ),
+        ]
+        for sfn_name, asl_obj in sfn_specs:
+            if _upsert_step_function(
+                sfn=sfn,
+                account_id=account_id,
+                region=region,
+                name=sfn_name,
+                asl_def=json.dumps(asl_obj),
+                role_arn=sfn_role_arn,
+                warnings=warnings,
+            ):
+                summary.setdefault("phase_c_step_functions", []).append(sfn_name)
+    except ClientError as exc:
+        warnings.append(
+            f"Hard-mode Phase C StepFunctions seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
+        )
+
+    # 9. Phase C ECS: (a) secrets.valueFrom LLM_PROVIDER_KEY, (b) command naming langgraph
+    try:
+        ssm.put_parameter(
+            Name=HARD_MODE_PHASE_C_SSM_SECRET_PARAM,
+            Value="demo-placeholder-not-secret",
+            Type="String",
+            Overwrite=True,
+            Tier="Standard",
+        )
+        ssm.add_tags_to_resource(
+            ResourceType="Parameter",
+            ResourceId=HARD_MODE_PHASE_C_SSM_SECRET_PARAM,
+            Tags=demo_tags(),
+        )
+        ssm_secret_arn = f"arn:aws:ssm:{region}:{account_id}:parameter{HARD_MODE_PHASE_C_SSM_SECRET_PARAM}"
+
+        ecs = session.client("ecs", region_name=region)
+        _retry_iam_propagation(
+            lambda: ecs.register_task_definition(
+                family="truvanai-demo-ecs-ssm-secret",
+                networkMode="awsvpc",
+                requiresCompatibilities=["FARGATE"],
+                cpu="256",
+                memory="512",
+                taskRoleArn=plain_role_arn,
+                executionRoleArn=plain_role_arn,
+                containerDefinitions=[
+                    {
+                        "name": "worker",
+                        "image": "public.ecr.aws/docker/library/python:3.11-slim",
+                        "essential": True,
+                        "secrets": [
+                            {"name": "LLM_PROVIDER_KEY", "valueFrom": ssm_secret_arn}
+                        ],
+                    }
+                ],
+                tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
+            )
+        )
+        summary.setdefault("phase_c_ecs_task_defs", []).append("truvanai-demo-ecs-ssm-secret")
+
+        _retry_iam_propagation(
+            lambda: ecs.register_task_definition(
+                family="truvanai-demo-ecs-langgraph-worker",
+                networkMode="awsvpc",
+                requiresCompatibilities=["FARGATE"],
+                cpu="256",
+                memory="512",
+                taskRoleArn=plain_role_arn,
+                containerDefinitions=[
+                    {
+                        "name": "graph-runner",
+                        "image": "public.ecr.aws/docker/library/python:3.11-slim",
+                        "essential": True,
+                        "command": ["python", "-m", "langgraph.cli", "run", "--app", "support_graph.py"],
+                    }
+                ],
+                tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
+            )
+        )
+        summary.setdefault("phase_c_ecs_task_defs", []).append("truvanai-demo-ecs-langgraph-worker")
+    except ClientError as exc:
+        warnings.append(
+            f"Hard-mode Phase C ECS seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
         )
 
     return summary
@@ -1371,6 +2015,155 @@ def _write_ground_truth(
             }
         )
 
+    # Phase C harder positives
+    entries.extend(
+        [
+            {
+                "name": "fn-8f3a2c",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:fn-8f3a2c",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["lambda"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Opaque-named Lambda with only MODEL_NAME=gpt-4o and LLM_BASE_URL",
+            },
+            {
+                "name": "email-sorter",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:email-sorter",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["lambda"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Clean env vars & plain role; handler code calls boto3.client('bedrock-runtime')",
+            },
+            {
+                "name": "order-webhook-processor",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:order-webhook-processor",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["lambda"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Clean name & env vars; attached to common-libs-v3 layer with openai & langchain",
+            },
+            {
+                "name": "truvanai-demo-bedrock-managed-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-bedrock-managed-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "IAM role with AWS-managed AmazonBedrockFullAccess attached",
+            },
+            {
+                "name": "truvanai-demo-bedrock-wildcard-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-bedrock-wildcard-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "IAM role with bedrock:* wildcard inline policy",
+            },
+            {
+                "name": "truvanai-demo-customer-policy-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-customer-policy-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "IAM role with customer-managed TruvanAIDemoBedrockInvokePolicy attached",
+            },
+            {
+                "name": "truvanai-demo-managed-ai-services-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-managed-ai-services-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "IAM role with comprehend, rekognition, and textract permissions",
+            },
+            {
+                "name": "truvanai-demo-sfn-bedrock-role",
+                "arn": f"arn:aws:iam::{account_id}:role/truvanai-demo-sfn-bedrock-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Dedicated Step Functions role with bedrock:InvokeModel",
+            },
+            {
+                "name": "truvanai-demo-sfn-parallel-bedrock",
+                "arn": f"arn:aws:states:{region}:{account_id}:stateMachine:truvanai-demo-sfn-parallel-bedrock",
+                "resource_type": "step_function",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["stepfunctions"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Step Function with invokeModel nested inside Parallel state",
+            },
+            {
+                "name": "truvanai-demo-sfn-agent-loop",
+                "arn": f"arn:aws:states:{region}:{account_id}:stateMachine:truvanai-demo-sfn-agent-loop",
+                "resource_type": "step_function",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["stepfunctions"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "Step Function with Choice state looping back to bedrock:invokeModel (agentic)",
+            },
+            {
+                "name": "truvanai-demo-sfn-linear-pipeline",
+                "arn": f"arn:aws:states:{region}:{account_id}:stateMachine:truvanai-demo-sfn-linear-pipeline",
+                "resource_type": "step_function",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["stepfunctions"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Fixed linear Step Function pipeline with one model call and no loop",
+            },
+            {
+                "name": "truvanai-demo-ecs-ssm-secret",
+                "arn": f"arn:aws:ecs:{region}:{account_id}:task-definition/truvanai-demo-ecs-ssm-secret",
+                "resource_type": "ecs_task_definition",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["ecs"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "ECS task def passing LLM_PROVIDER_KEY via secrets.valueFrom (SSM ARN)",
+            },
+            {
+                "name": "truvanai-demo-ecs-langgraph-worker",
+                "arn": f"arn:aws:ecs:{region}:{account_id}:task-definition/truvanai-demo-ecs-langgraph-worker",
+                "resource_type": "ecs_task_definition",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["ecs"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "ECS task def with command line naming langgraph (agentic)",
+            },
+        ]
+    )
+
     gt_path = Path(".truvanai") / "ground_truth.json"
     gt_path.parent.mkdir(parents=True, exist_ok=True)
     gt_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
@@ -1390,8 +2183,7 @@ def _ensure_bucket(s3_client: Any, bucket: str, region: str) -> None:
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "")
         if code not in ("404", "NoSuchBucket", "NotFound"):
-            if code in ("403", "AccessDenied"):
-                raise
+            raise
     kwargs: Dict[str, Any] = {"Bucket": bucket}
     if region != "us-east-1":
         kwargs["CreateBucketConfiguration"] = {"LocationConstraint": region}

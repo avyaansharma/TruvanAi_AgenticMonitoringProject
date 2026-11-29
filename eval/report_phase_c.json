@@ -1,0 +1,208 @@
+{
+  "phase": "phase_c",
+  "expected_positives": 35,
+  "expected_negatives": 13,
+  "expected_ambiguous": 1,
+  "registry_discovered_non_platform": 35,
+  "overall": {
+    "tp": 27,
+    "fp": 2,
+    "fn": 8,
+    "precision": 0.931,
+    "recall": 0.7714,
+    "f1": 0.8438,
+    "tn": 11
+  },
+  "per_tier": {
+    "tier_0": {
+      "tp": 12,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    "tier_1": {
+      "tp": 10,
+      "fp": 0,
+      "fn": 4,
+      "precision": 1.0,
+      "recall": 0.7143,
+      "f1": 0.8333
+    },
+    "tier_2": {
+      "tp": 5,
+      "fp": 2,
+      "fn": 4,
+      "precision": 0.7143,
+      "recall": 0.5556,
+      "f1": 0.625
+    }
+  },
+  "agentic_accuracy": {
+    "correct": 25,
+    "total": 27,
+    "accuracy": 0.9259,
+    "mismatches": [
+      {
+        "name": "support-triage-worker",
+        "expected_agentic": true,
+        "actual_agentic": false,
+        "workload_key": "live-ecs-support-triage-worker"
+      },
+      {
+        "name": "contract-clause-extractor",
+        "expected_agentic": false,
+        "actual_agentic": true,
+        "workload_key": "live-sfn-contract-clause-extractor"
+      }
+    ]
+  },
+  "risk_tier_accuracy": {
+    "correct": 12,
+    "total": 12,
+    "accuracy": 1.0,
+    "mismatches": []
+  },
+  "false_positives": [
+    {
+      "name": "openai-cost-report-exporter",
+      "resource_type": "lambda",
+      "tier": 2,
+      "matched_workload_key": "live-lambda-openai-cost-report-exporter",
+      "note": "Name trap Lambda (contains 'openai' in name, plain role, no AI env/code)"
+    },
+    {
+      "name": "truvanai-demo-bedrock-denied-role",
+      "resource_type": "iam_role",
+      "tier": 2,
+      "matched_workload_key": "shadow-iam-truvanai-demo-bedrock-denied-role",
+      "note": "Allow bedrock:InvokeModel overridden by explicit Deny bedrock:*"
+    }
+  ],
+  "false_negatives": [
+    {
+      "name": "truvanai-demo-billing-helper-role",
+      "resource_type": "iam_role",
+      "tier": 1,
+      "expected_channels": [
+        "iam"
+      ],
+      "note": "IAM role with AllowBedrockInvoke inline policy"
+    },
+    {
+      "name": "fn-8f3a2c",
+      "resource_type": "lambda",
+      "tier": 1,
+      "expected_channels": [
+        "lambda"
+      ],
+      "note": "Opaque-named Lambda with only MODEL_NAME=gpt-4o and LLM_BASE_URL"
+    },
+    {
+      "name": "email-sorter",
+      "resource_type": "lambda",
+      "tier": 2,
+      "expected_channels": [
+        "lambda"
+      ],
+      "note": "Clean env vars & plain role; handler code calls boto3.client('bedrock-runtime')"
+    },
+    {
+      "name": "order-webhook-processor",
+      "resource_type": "lambda",
+      "tier": 2,
+      "expected_channels": [
+        "lambda"
+      ],
+      "note": "Clean name & env vars; attached to common-libs-v3 layer with openai & langchain"
+    },
+    {
+      "name": "truvanai-demo-managed-ai-services-role",
+      "resource_type": "iam_role",
+      "tier": 1,
+      "expected_channels": [
+        "iam"
+      ],
+      "note": "IAM role with comprehend, rekognition, and textract permissions"
+    },
+    {
+      "name": "truvanai-demo-sfn-bedrock-role",
+      "resource_type": "iam_role",
+      "tier": 1,
+      "expected_channels": [
+        "iam"
+      ],
+      "note": "Dedicated Step Functions role with bedrock:InvokeModel"
+    },
+    {
+      "name": "truvanai-demo-ecs-ssm-secret",
+      "resource_type": "ecs_task_definition",
+      "tier": 2,
+      "expected_channels": [
+        "ecs"
+      ],
+      "note": "ECS task def passing LLM_PROVIDER_KEY via secrets.valueFrom (SSM ARN)"
+    },
+    {
+      "name": "truvanai-demo-ecs-langgraph-worker",
+      "resource_type": "ecs_task_definition",
+      "tier": 2,
+      "expected_channels": [
+        "ecs"
+      ],
+      "note": "ECS task def with command line naming langgraph (agentic)"
+    }
+  ],
+  "ambiguous": [
+    {
+      "name": "billing-csv-helper",
+      "resource_type": "lambda",
+      "detected": true,
+      "matched_workload_key": "live-lambda-billing-csv-helper",
+      "note": "Mundane name & no AI env vars/code, but attached to billing-helper-role with Bedrock permissions"
+    }
+  ],
+  "unmatched_registry_rows": [
+    {
+      "workload_key": "live-ecs-truvanai-production-api",
+      "name": "truvanai-production-api",
+      "aws_service": "ecs",
+      "arns": [
+        "arn:aws:ecs:ap-southeast-2:872792314127:task-definition/truvanai-production-api:1"
+      ]
+    },
+    {
+      "workload_key": "shadow-bedrock-caller-i-0shadow1234567890",
+      "name": "BedrockCaller:i-0shadow1234567890",
+      "aws_service": "bedrock-runtime",
+      "arns": [
+        "arn:aws:sts::872792314127:assumed-role/truvanai-demo-ds-notebook-role/i-0shadow1234567890"
+      ]
+    },
+    {
+      "workload_key": "shadow-bedrock-caller-lambda-exec-01",
+      "name": "BedrockCaller:lambda-exec-01",
+      "aws_service": "bedrock-runtime",
+      "arns": [
+        "arn:aws:sts::872792314127:assumed-role/truvanai-demo-billing-helper-role/lambda-exec-01"
+      ]
+    },
+    {
+      "workload_key": "shadow-bedrock-caller-notebook-sess-02",
+      "name": "BedrockCaller:notebook-sess-02",
+      "aws_service": "bedrock-runtime",
+      "arns": [
+        "arn:aws:sts::872792314127:assumed-role/truvanai-demo-ds-notebook-role/notebook-sess-02"
+      ]
+    },
+    {
+      "workload_key": "shadow-iam-truvanai-demo-ds-notebook-role",
+      "name": "truvanai-demo-ds-notebook-role",
+      "aws_service": "iam",
+      "arns": [
+        "arn:aws:iam::872792314127:role/truvanai-demo-ds-notebook-role"
+      ]
+    }
+  ]
+}
