@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session, load_only, sessionmaker
 from backend.agents.crawler_agent import run_crawler_agent
 from backend.agents.observability_agent import run_observability_agent
 from backend.api.auth import AuthPrincipal, require_role, validate_production_security
+from backend.api.detection_quality import load_detection_report
 from backend.api.metrics_service import (
     _SELF_DOGFOOD_WKEYS as _SELF_DOGFOOD_WKEYS,
     _build_audit_performance as _build_audit_performance,
@@ -1123,6 +1124,11 @@ def create_app(
             ).model_dump()
             for r in rows
         ]
+
+    @app.get("/api/detection-quality", dependencies=[Depends(require_viewer)])
+    def get_detection_quality() -> Dict[str, Any]:
+        """Measured discovery precision/recall from the latest local eval report (if present)."""
+        return load_detection_report(_get_cfg().truvanai_detection_report_path)
 
     async def _guard_eventbridge(request: Request) -> None:
         cfg = settings_override or get_settings()

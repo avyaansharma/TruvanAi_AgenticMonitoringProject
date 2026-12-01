@@ -10,12 +10,14 @@ import io
 import json
 import logging
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Tuple
-import urllib.request
 import uuid
 import zipfile
 
 import boto3
+import urllib3
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 from opentelemetry.trace import SpanKind
@@ -86,7 +88,7 @@ _LAMBDA_AGENT_MARKER_TOKENS = (
     "mcp",
 )
 
-_POOL_CONFIG = BotoConfig(max_pool_connections=20, retries={"max_attempts": 3, "mode": "standard"})
+_POOL_CONFIG = BotoConfig(max_pool_connections=32, retries={"max_attempts": 3, "mode": "standard"})
 
 _AI_IAM_ACTION_PREFIXES = (
     "bedrock:invokemodel",
@@ -342,8 +344,6 @@ def _inspect_lambda_for_ai(
 ) -> Tuple[bool, List[str]]:
     """Inspect Lambda metadata safely (ENV KEY NAMES ONLY — never reads or logs values) + IAM role correlation."""
     markers: List[str] = []
-    fn_name = str(fn.get("FunctionName", ""))
-    desc = str(fn.get("Description", ""))
 
     # Safe: inspect ONLY environment variable key names, NEVER values!
     env_vars = (fn.get("Environment") or {}).get("Variables") or {}
@@ -395,64 +395,100 @@ _CODE_AI_SIGNALS = (
 )
 
 
+_ZIP_HTTP_POOL = urllib3.PoolManager(num_pools=8, maxsize=20)
+
+
 def _download_zip_bytes(url: str, timeout: float = 5.0) -> bytes:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.read()
+    resp = _ZIP_HTTP_POOL.request("GET", url, timeout=timeout, preload_content=True)
+    if resp.status >= 400:
+        raise RuntimeError(f"HTTP {resp.status} downloading Lambda package")
+    return resp.data
+
+
+# Process-lifetime caches. Lambda layer versions are immutable (keyed by version ARN) and a
+# function's package is immutable for a given CodeSha256, so results can be reused across crawls
+# and deduplicated across identical deployment packages. Failed/transient fetches are never cached.
+_LAMBDA_CODE_CACHE: Dict[str, List[str]] = {}
+_LAMBDA_LAYER_CACHE: Dict[str, List[str]] = {}
+_LAMBDA_CACHE_LOCK = threading.Lock()
+
+
+def clear_lambda_inspection_caches() -> None:
+    """Reset in-process Lambda code/layer inspection caches (used by tests)."""
+    with _LAMBDA_CACHE_LOCK:
+        _LAMBDA_CODE_CACHE.clear()
+        _LAMBDA_LAYER_CACHE.clear()
 
 
 def _inspect_lambda_layer_zip(lam: Any, layer_arn: str) -> List[str]:
-    """Download a Lambda layer zip (<=5MB) and scan entry paths for AI SDK packages."""
+    """Download a Lambda layer zip (<=5MB) and scan entry paths for AI SDK packages.
+
+    Cached per layer-version ARN (immutable); errors return [] without caching.
+    """
     if not hasattr(lam, "get_layer_version_by_arn"):
         return []
+    with _LAMBDA_CACHE_LOCK:
+        if layer_arn in _LAMBDA_LAYER_CACHE:
+            return list(_LAMBDA_LAYER_CACHE[layer_arn])
     try:
         resp = lam.get_layer_version_by_arn(Arn=layer_arn)
         content = resp.get("Content") or {}
-        if int(content.get("CodeSize") or 0) > 5_000_000:
-            return []
-        loc = content.get("Location")
-        if not loc:
-            return []
-        zbytes = _download_zip_bytes(str(loc))
         found: List[str] = []
-        with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
-            names = [n.lower() for n in zf.namelist()]
-        for pkg in _LAYER_AI_PACKAGES:
-            if any(pkg in n for n in names):
-                found.append(f"layer_pkg:{pkg.rstrip('/')}")
-        return sorted(set(found))
+        loc = content.get("Location")
+        if int(content.get("CodeSize") or 0) <= 5_000_000 and loc:
+            zbytes = _download_zip_bytes(str(loc))
+            with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+                names = [n.lower() for n in zf.namelist()]
+            for pkg in _LAYER_AI_PACKAGES:
+                if any(pkg in n for n in names):
+                    found.append(f"layer_pkg:{pkg.rstrip('/')}")
+        result = sorted(set(found))
+        with _LAMBDA_CACHE_LOCK:
+            _LAMBDA_LAYER_CACHE[layer_arn] = result
+        return list(result)
     except Exception as exc:
         logger.debug("Lambda layer zip inspection skipped for %s: %s", layer_arn, exc)
         return []
 
 
-def _inspect_lambda_code_zip(lam: Any, fn_name: str) -> List[str]:
-    """Download a small Lambda deployment package (<=512KB) and scan source files for AI SDK calls."""
+def _inspect_lambda_code_zip(lam: Any, fn_name: str, code_sha256: str = "") -> List[str]:
+    """Download a small Lambda deployment package (<=512KB) and scan source files for AI SDK calls.
+
+    When `code_sha256` is provided the result is cached on (fn_name, code_sha256), so unchanged
+    functions are never re-downloaded on warm crawls. Errors return [] without caching.
+    """
     if not hasattr(lam, "get_function"):
         return []
+    cache_key = code_sha256 if code_sha256 else None
+    if cache_key is not None:
+        with _LAMBDA_CACHE_LOCK:
+            if cache_key in _LAMBDA_CODE_CACHE:
+                return list(_LAMBDA_CODE_CACHE[cache_key])
     try:
         resp = lam.get_function(FunctionName=fn_name)
         cfg = resp.get("Configuration") or {}
-        if int(cfg.get("CodeSize") or 0) > 512_000:
-            return []
-        loc = (resp.get("Code") or {}).get("Location")
-        if not loc:
-            return []
-        zbytes = _download_zip_bytes(str(loc))
-        total_read = 0
         found: List[str] = []
-        with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
-            for info in zf.infolist():
-                if info.file_size <= 0 or total_read >= 200_000:
-                    continue
-                if not info.filename.lower().endswith((".py", ".js", ".ts", ".mjs")):
-                    continue
-                raw = zf.read(info.filename)[: 200_000 - total_read]
-                total_read += len(raw)
-                text_l = raw.decode("utf-8", errors="ignore").lower()
-                for sig in _CODE_AI_SIGNALS:
-                    if sig in text_l:
-                        found.append(f"code:{sig}")
-        return sorted(set(found))
+        loc = (resp.get("Code") or {}).get("Location")
+        if int(cfg.get("CodeSize") or 0) <= 512_000 and loc:
+            zbytes = _download_zip_bytes(str(loc))
+            total_read = 0
+            with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+                for info in zf.infolist():
+                    if info.file_size <= 0 or total_read >= 200_000:
+                        continue
+                    if not info.filename.lower().endswith((".py", ".js", ".ts", ".mjs")):
+                        continue
+                    raw = zf.read(info.filename)[: 200_000 - total_read]
+                    total_read += len(raw)
+                    text_l = raw.decode("utf-8", errors="ignore").lower()
+                    for sig in _CODE_AI_SIGNALS:
+                        if sig in text_l:
+                            found.append(f"code:{sig}")
+        result = sorted(set(found))
+        if cache_key is not None:
+            with _LAMBDA_CACHE_LOCK:
+                _LAMBDA_CODE_CACHE[cache_key] = result
+        return list(result)
     except Exception as exc:
         logger.debug("Lambda code zip inspection skipped for %s: %s", fn_name, exc)
         return []
@@ -823,6 +859,500 @@ def _load_telemetry_stats_by_workload(db: Session) -> Dict[str, Dict[str, Any]]:
     return stats
 
 
+def _probe_bedrock_agents(
+    ba: Any, account_id: str, region: str, max_pages: int
+) -> Tuple[Dict[str, Dict[str, Any]], int, bool, List[str]]:
+    entries: Dict[str, Dict[str, Any]] = {}
+    warn: List[str] = []
+    try:
+        agents: List[Dict[str, Any]] = []
+        next_token: str | None = None
+        for _ in range(max_pages):
+            req_kwargs: Dict[str, Any] = {"maxResults": 20}
+            if next_token:
+                req_kwargs["nextToken"] = next_token
+            resp = ba.list_agents(**req_kwargs)
+            agents.extend(resp.get("agentSummaries", []) or [])
+            next_token = resp.get("nextToken")
+            if not next_token:
+                break
+        for ag in agents:
+            ag_name = ag.get("agentName", "bedrock-agent")
+            wkey = f"live-bedrock-{ag.get('agentId', ag_name).lower()}"
+            ag_guardrails: List[str] = []
+            gr_cfg = ag.get("guardrailConfiguration")
+            if isinstance(gr_cfg, dict) and gr_cfg.get("guardrailIdentifier"):
+                ag_guardrails.append(str(gr_cfg["guardrailIdentifier"]))
+            entries[wkey] = {
+                "workload_key": wkey,
+                "discovery_source": "live_aws_api",
+                "s3_uris": [],
+                "otel_traces": [],
+                "aws_account_id": account_id,
+                "aws_region": region,
+                "manifest": {
+                    "workload_key": wkey,
+                    "name": ag_name,
+                    "description": ag.get("description", "Live Amazon Bedrock Agent discovered via AWS API"),
+                    "business_unit": "Cloud Platform",
+                    "aws_service": "bedrock-agent",
+                    "aws_resource_arns": [f"arn:aws:bedrock:{region}:{account_id}:agent/{ag.get('agentId', '')}"],
+                    "guardrails_configured": ag_guardrails,
+                    "runtime_framework": "aws-bedrock-agent",
+                    "orchestration_pattern": "bedrock_agent_loop",
+                    "iam_permission_scope": "read_write",
+                    "monitoring_enabled": True,
+                },
+            }
+        return entries, len(agents), True, warn
+    except ClientError as exc:
+        warn.append(f"Live bedrock-agent probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live bedrock-agent probe note: {exc}")
+    return entries, 0, False, warn
+
+
+def _probe_bedrock_kbs(
+    ba: Any, account_id: str, region: str, max_pages: int
+) -> Tuple[Dict[str, Dict[str, Any]], int, bool, List[str]]:
+    entries: Dict[str, Dict[str, Any]] = {}
+    warn: List[str] = []
+    try:
+        kbs: List[Dict[str, Any]] = []
+        next_token: str | None = None
+        for _ in range(max_pages):
+            req_kwargs: Dict[str, Any] = {"maxResults": 20}
+            if next_token:
+                req_kwargs["nextToken"] = next_token
+            kb_resp = ba.list_knowledge_bases(**req_kwargs)
+            kbs.extend(kb_resp.get("knowledgeBaseSummaries", []) or [])
+            next_token = kb_resp.get("nextToken")
+            if not next_token:
+                break
+        for kb in kbs:
+            kb_id = kb.get("knowledgeBaseId", "kb")
+            kb_name = kb.get("name", kb_id)
+            wkey = f"live-bedrock-kb-{kb_id.lower()}"
+            entries[wkey] = {
+                "workload_key": wkey,
+                "discovery_source": "live_aws_api",
+                "s3_uris": [],
+                "otel_traces": [],
+                "aws_account_id": account_id,
+                "aws_region": region,
+                "manifest": {
+                    "workload_key": wkey,
+                    "name": kb_name,
+                    "description": kb.get("description", "Live Amazon Bedrock Knowledge Base discovered via AWS API"),
+                    "business_unit": "Knowledge & Search",
+                    "aws_service": "bedrock-knowledge-base",
+                    "aws_resource_arns": [f"arn:aws:bedrock:{region}:{account_id}:knowledge-base/{kb_id}"],
+                    "runtime_framework": "bedrock-knowledge-base",
+                    "orchestration_pattern": "static_rag",
+                    "iam_permission_scope": "read_only",
+                    "monitoring_enabled": True,
+                },
+            }
+        return entries, len(kbs), True, warn
+    except ClientError as exc:
+        warn.append(f"Live bedrock-knowledge-bases probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live bedrock-knowledge-bases probe note: {exc}")
+    return entries, 0, False, warn
+
+
+def _probe_bedrock_guardrails_and_logging(
+    br: Any,
+    max_pages: int,
+) -> Tuple[List[str], int, bool, set[str], List[str]]:
+    guardrails: List[str] = []
+    bedrock_lgs: set[str] = set()
+    warn: List[str] = []
+    ok = False
+    try:
+        grs: List[Dict[str, Any]] = []
+        next_token: str | None = None
+        for _ in range(max_pages):
+            req_kwargs: Dict[str, Any] = {"maxResults": 20}
+            if next_token:
+                req_kwargs["nextToken"] = next_token
+            gr_resp = br.list_guardrails(**req_kwargs)
+            grs.extend(gr_resp.get("guardrails", []) or [])
+            next_token = gr_resp.get("nextToken")
+            if not next_token:
+                break
+        ok = True
+        for gr in grs:
+            if gr.get("name"):
+                guardrails.append(str(gr["name"]))
+    except ClientError as exc:
+        warn.append(f"Live bedrock-guardrails probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live bedrock-guardrails probe note: {exc}")
+
+    try:
+        if hasattr(br, "get_model_invocation_logging_configuration"):
+            cfg_resp = br.get_model_invocation_logging_configuration() or {}
+            lg_cfg = (cfg_resp.get("loggingConfig") or {}).get("cloudWatchConfig") or {}
+            if lg_cfg.get("logGroupName"):
+                bedrock_lgs.add(str(lg_cfg["logGroupName"]))
+    except ClientError as exc:
+        warn.append(f"Bedrock invocation logging config skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        logger.debug("Bedrock model invocation logging configuration probe skipped: %s", exc)
+    return guardrails, len(guardrails), ok, bedrock_lgs, warn
+
+
+def _probe_sagemaker_endpoints(
+    sm: Any, account_id: str, region: str, max_pages: int
+) -> Tuple[Dict[str, Dict[str, Any]], int, bool, List[str]]:
+    entries: Dict[str, Dict[str, Any]] = {}
+    warn: List[str] = []
+    try:
+        endpoints: List[Dict[str, Any]] = []
+        next_token: str | None = None
+        for _ in range(max_pages):
+            req_kwargs: Dict[str, Any] = {"MaxResults": 20}
+            if next_token:
+                req_kwargs["NextToken"] = next_token
+            resp = sm.list_endpoints(**req_kwargs)
+            endpoints.extend(resp.get("Endpoints", []) or [])
+            next_token = resp.get("NextToken")
+            if not next_token:
+                break
+        for ep in endpoints:
+            ep_name = ep.get("EndpointName", "sagemaker-endpoint")
+            wkey = f"live-sagemaker-{ep_name.lower()}"
+            entries[wkey] = {
+                "workload_key": wkey,
+                "discovery_source": "live_aws_api",
+                "s3_uris": [],
+                "otel_traces": [],
+                "aws_account_id": account_id,
+                "aws_region": region,
+                "manifest": {
+                    "workload_key": wkey,
+                    "name": ep_name,
+                    "description": f"Live Amazon SageMaker Endpoint ({ep.get('EndpointStatus', 'InService')})",
+                    "business_unit": "ML Platform",
+                    "aws_service": "sagemaker",
+                    "aws_resource_arns": [ep.get("EndpointArn", "")],
+                    "runtime_framework": "sagemaker-endpoint",
+                    "orchestration_pattern": "stateless_inference",
+                    "iam_permission_scope": "read_only",
+                    "monitoring_enabled": True,
+                },
+            }
+        return entries, len(endpoints), True, warn
+    except ClientError as exc:
+        warn.append(f"Live sagemaker probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live sagemaker probe note: {exc}")
+    return entries, 0, False, warn
+
+
+def _probe_iam_principals(
+    iam_client: Any, account_id: str, region: str
+) -> Tuple[Dict[str, List[str]], Dict[str, Tuple[str, Dict[str, Any]]], int, bool, List[str]]:
+    ai_role_actions: Dict[str, List[str]] = {}
+    iam_candidates: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    warn: List[str] = []
+    if iam_client is None:
+        return ai_role_actions, iam_candidates, 0, False, warn
+    try:
+        roles_list: List[Dict[str, Any]] = []
+        marker_iam: str | None = None
+        for _ in range(10):
+            rq: Dict[str, Any] = {"MaxItems": 100}
+            if marker_iam:
+                rq["Marker"] = marker_iam
+            r_resp = iam_client.list_roles(**rq)
+            roles_list.extend(r_resp.get("Roles", []) or [])
+            if not r_resp.get("IsTruncated"):
+                break
+            marker_iam = r_resp.get("Marker")
+
+        filtered_roles = [
+            r for r in roles_list
+            if "/aws-service-role/" not in str(r.get("Path") or "")
+            and not str(r.get("RoleName") or "").startswith("AWSServiceRoleFor")
+        ]
+        policy_doc_cache: Dict[str, List[str]] = {}
+        policy_cache_lock = threading.Lock()
+
+        def _inspect_role(role: Dict[str, Any]) -> Tuple[str, str, List[str]]:
+            r_name = str(role.get("RoleName") or "")
+            r_arn = str(role.get("Arn") or "")
+            actions_found: List[str] = []
+            try:
+                for pol_name in iam_client.list_role_policies(RoleName=r_name).get("PolicyNames", []) or []:
+                    pdoc = iam_client.get_role_policy(RoleName=r_name, PolicyName=pol_name).get("PolicyDocument")
+                    actions_found.extend(_extract_ai_actions_from_policy_doc(pdoc))
+            except ClientError as exc:
+                logger.debug("IAM inline policy lookup skipped for role %s: %s", r_name, exc)
+            try:
+                for att in iam_client.list_attached_role_policies(RoleName=r_name).get("AttachedPolicies", []) or []:
+                    p_name = str(att.get("PolicyName") or "")
+                    p_arn = str(att.get("PolicyArn") or "")
+                    if any(k in p_name.lower() for k in ("bedrock", "sagemaker")):
+                        actions_found.append(f"attached:{p_name}")
+                    elif ":iam::aws:policy/" not in p_arn and hasattr(iam_client, "get_policy"):
+                        with policy_cache_lock:
+                            cached = policy_doc_cache.get(p_arn)
+                        if cached is None:
+                            try:
+                                ver_id = iam_client.get_policy(PolicyArn=p_arn).get("Policy", {}).get("DefaultVersionId")
+                                cached = []
+                                if ver_id:
+                                    vdoc = iam_client.get_policy_version(PolicyArn=p_arn, VersionId=ver_id).get("PolicyVersion", {}).get("Document")
+                                    cached = _extract_ai_actions_from_policy_doc(vdoc)
+                                with policy_cache_lock:
+                                    policy_doc_cache[p_arn] = cached
+                            except ClientError as exc:
+                                logger.debug("IAM policy version lookup skipped for %s: %s", p_arn, exc)
+                                cached = []
+                        actions_found.extend(cached)
+            except ClientError as exc:
+                logger.debug("IAM attached policy list skipped for role %s: %s", r_name, exc)
+            return r_name, r_arn, sorted(set(actions_found))
+
+        if filtered_roles:
+            with ThreadPoolExecutor(max_workers=min(10, len(filtered_roles))) as pool:
+                for r_name, r_arn, actions_found in pool.map(_inspect_role, filtered_roles):
+                    if actions_found and r_arn:
+                        ai_role_actions[r_arn] = actions_found
+                        wkey = f"shadow-iam-{_slugify_key(r_name)}"
+                        iam_candidates[wkey] = (
+                            r_arn,
+                            {
+                                "workload_key": wkey,
+                                "discovery_source": "iam_ai_principal",
+                                "s3_uris": [],
+                                "otel_traces": [],
+                                "aws_account_id": account_id,
+                                "aws_region": region,
+                                "shadow_signals": [f"iam_action:{a}" for a in actions_found[:5]],
+                                "manifest": {
+                                    "workload_key": wkey,
+                                    "name": r_name,
+                                    "description": f"Shadow IAM Role granting AI permissions ({', '.join(actions_found[:3])}) without registered manifest.",
+                                    "business_unit": "Unassigned (Shadow AI)",
+                                    "owner_email": "",
+                                    "aws_service": "iam",
+                                    "aws_resource_arns": [r_arn],
+                                    "runtime_framework": "iam-principal",
+                                    "orchestration_pattern": "single_shot_llm",
+                                    "iam_permission_scope": "read_write",
+                                    "impact_assessment_status": "not_started",
+                                    "monitoring_enabled": False,
+                                },
+                            },
+                        )
+        return ai_role_actions, iam_candidates, len(ai_role_actions), True, warn
+    except ClientError as exc:
+        warn.append(f"Live iam probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live iam probe note: {exc}")
+    return ai_role_actions, iam_candidates, 0, False, warn
+
+
+def _probe_lambda_list(lam: Any, max_pages: int) -> Tuple[List[Dict[str, Any]], bool, List[str]]:
+    warn: List[str] = []
+    try:
+        fns: List[Dict[str, Any]] = []
+        marker: str | None = None
+        for _ in range(max_pages):
+            req_kwargs: Dict[str, Any] = {"MaxItems": 50}
+            if marker:
+                req_kwargs["Marker"] = marker
+            resp = lam.list_functions(**req_kwargs)
+            fns.extend(resp.get("Functions", []) or [])
+            marker = resp.get("NextMarker")
+            if not marker:
+                break
+        return fns, True, warn
+    except ClientError as exc:
+        warn.append(f"Live lambda probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live lambda probe note: {exc}")
+    return [], False, warn
+
+
+def _probe_ecs_descriptions(ecs_client: Any) -> Tuple[List[Tuple[str, str, Dict[str, Any]]], bool, List[str]]:
+    warn: List[str] = []
+    if ecs_client is None:
+        return [], False, warn
+    try:
+        td_arns: List[str] = []
+        next_tok: str | None = None
+        for _ in range(5):
+            ek: Dict[str, Any] = {"status": "ACTIVE", "maxResults": 50}
+            if next_tok:
+                ek["nextToken"] = next_tok
+            eresp = ecs_client.list_task_definitions(**ek)
+            td_arns.extend(eresp.get("taskDefinitionArns", []) or [])
+            next_tok = eresp.get("nextToken")
+            if not next_tok or len(td_arns) >= 50:
+                break
+        latest_by_family: Dict[str, str] = {}
+        for arn in td_arns[:50]:
+            fam = arn.split("/")[-1].rsplit(":", 1)[0]
+            latest_by_family[fam] = arn
+
+        def _describe(item: Tuple[str, str]) -> Tuple[str, str, Dict[str, Any]] | None:
+            fam, td_arn = item
+            try:
+                td = ecs_client.describe_task_definition(taskDefinition=td_arn).get("taskDefinition") or {}
+                return fam, td_arn, td
+            except ClientError as exc:
+                logger.debug("ECS describe_task_definition skipped for %s: %s", td_arn, exc)
+                return None
+
+        described: List[Tuple[str, str, Dict[str, Any]]] = []
+        items = list(latest_by_family.items())
+        if items:
+            with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+                for res in pool.map(_describe, items):
+                    if res is not None:
+                        described.append(res)
+        return described, True, warn
+    except ClientError as exc:
+        warn.append(f"Live ecs probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live ecs probe note: {exc}")
+    return [], False, warn
+
+
+def _probe_sfn_descriptions(sfn_client: Any) -> Tuple[List[Tuple[str, str, Dict[str, Any]]], bool, List[str]]:
+    warn: List[str] = []
+    if sfn_client is None:
+        return [], False, warn
+    try:
+        sms: List[Dict[str, Any]] = []
+        next_tok: str | None = None
+        for _ in range(5):
+            sk: Dict[str, Any] = {"maxResults": 50}
+            if next_tok:
+                sk["nextToken"] = next_tok
+            sresp = sfn_client.list_state_machines(**sk)
+            sms.extend(sresp.get("stateMachines", []) or [])
+            next_tok = sresp.get("nextToken")
+            if not next_tok or len(sms) >= 50:
+                break
+
+        def _describe(sm_item: Dict[str, Any]) -> Tuple[str, str, Dict[str, Any]] | None:
+            sm_arn = str(sm_item.get("stateMachineArn") or "")
+            sm_name = str(sm_item.get("name") or "sfn-ai")
+            try:
+                return sm_name, sm_arn, sfn_client.describe_state_machine(stateMachineArn=sm_arn)
+            except ClientError as exc:
+                logger.debug("StepFunctions describe_state_machine skipped for %s: %s", sm_arn, exc)
+                return None
+
+        described: List[Tuple[str, str, Dict[str, Any]]] = []
+        targets = sms[:50]
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
+                for res in pool.map(_describe, targets):
+                    if res is not None:
+                        described.append(res)
+        return described, True, warn
+    except ClientError as exc:
+        warn.append(f"Live stepfunctions probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live stepfunctions probe note: {exc}")
+    return [], False, warn
+
+
+def _probe_apigw_raw(
+    apigw_v1: Any, apigw_v2: Any
+) -> Tuple[List[Tuple[str, str, List[str]]], List[Tuple[str, str]], bool, List[str]]:
+    v2_apis: List[Tuple[str, str, List[str]]] = []
+    v1_apis: List[Tuple[str, str]] = []
+    warn: List[str] = []
+    any_ok = False
+    if apigw_v2 is not None:
+        try:
+            apis_v2 = apigw_v2.get_apis(MaxResults="50").get("Items", []) or []
+            any_ok = True
+
+            def _get_ints(api_item: Dict[str, Any]) -> Tuple[str, str, List[str]]:
+                api_id = str(api_item.get("ApiId") or "")
+                api_name = str(api_item.get("Name") or api_id)
+                ints = apigw_v2.get_integrations(ApiId=api_id, MaxResults="50").get("Items", []) or []
+                return api_id, api_name, [str(itg.get("IntegrationUri") or "") for itg in ints]
+
+            if apis_v2:
+                with ThreadPoolExecutor(max_workers=min(6, len(apis_v2))) as pool:
+                    v2_apis.extend(pool.map(_get_ints, apis_v2))
+        except ClientError as exc:
+            warn.append(f"Live apigatewayv2 probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+        except Exception as exc:
+            warn.append(f"Live apigatewayv2 probe note: {exc}")
+    if apigw_v1 is not None:
+        try:
+            apis_v1 = apigw_v1.get_rest_apis(limit=50).get("items", []) or []
+            any_ok = True
+            for api_item in apis_v1:
+                v1_apis.append((str(api_item.get("id") or ""), str(api_item.get("name") or api_item.get("id") or "")))
+        except ClientError as exc:
+            warn.append(f"Live apigateway probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+        except Exception as exc:
+            warn.append(f"Live apigateway probe note: {exc}")
+    return v2_apis, v1_apis, any_ok, warn
+
+
+def _probe_cloudtrail(ct_client: Any) -> Tuple[Dict[str, Dict[str, Any]], int, bool, List[str]]:
+    entries: Dict[str, Dict[str, Any]] = {}
+    warn: List[str] = []
+    if ct_client is None:
+        return entries, 0, False, warn
+    try:
+        ev_names = ("InvokeModel", "Converse", "InvokeAgent", "InvokeEndpoint")
+
+        def _lookup(ev_name: str) -> Tuple[str, List[Dict[str, Any]]]:
+            ct_resp = ct_client.lookup_events(
+                LookupAttributes=[{"AttributeKey": "EventName", "AttributeValue": ev_name}],
+                MaxResults=10,
+            )
+            return ev_name, (ct_resp.get("Events", []) or [])
+
+        total = 0
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for ev_name, evs in pool.map(_lookup, ev_names):
+                for ev in evs:
+                    total += 1
+                    uname = str(ev.get("Username") or "unknown-caller")
+                    wkey = f"shadow-ct-{_slugify_key(uname)}"
+                    if wkey not in entries:
+                        entries[wkey] = {
+                            "workload_key": wkey,
+                            "discovery_source": "cloudtrail_invoke",
+                            "s3_uris": [],
+                            "otel_traces": [],
+                            "shadow_signals": [f"cloudtrail:{ev_name}"],
+                            "manifest": {
+                                "workload_key": wkey,
+                                "name": f"CloudTrailCaller:{uname}",
+                                "description": f"CloudTrail {ev_name} AI invocation by {uname}",
+                                "business_unit": "Unassigned (Shadow AI)",
+                                "owner_email": "",
+                                "aws_service": "cloudtrail",
+                                "runtime_framework": "aws-sdk-direct",
+                                "orchestration_pattern": "single_shot_llm",
+                                "iam_permission_scope": "read_write",
+                                "impact_assessment_status": "not_started",
+                                "monitoring_enabled": False,
+                            },
+                        }
+        return entries, total, True, warn
+    except ClientError as exc:
+        warn.append(f"Live cloudtrail probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live cloudtrail probe note: {exc}")
+    return entries, 0, False, warn
+
+
 def collect_live_aws_probes(
     aws_clients: Dict[str, Any],
     account_id: str,
@@ -876,318 +1406,143 @@ def collect_live_aws_probes(
             "gen_ai.tool.type": "aws_sdk",
         },
     ) as probe_span:
-        # 1. Bedrock Agents (paginated)
-        try:
-            ba = aws_clients["bedrock-agent"]
-            agents: List[Dict[str, Any]] = []
-            next_token: str | None = None
-            for _ in range(max_pages):
-                req_kwargs: Dict[str, Any] = {"maxResults": 20}
-                if next_token:
-                    req_kwargs["nextToken"] = next_token
-                resp = ba.list_agents(**req_kwargs)
-                agents.extend(resp.get("agentSummaries", []) or [])
-                next_token = resp.get("nextToken")
-                if not next_token:
-                    break
-            probe_ok["bedrock_agents"] = True
-            counts["bedrock_agents"] = len(agents)
-            for ag in agents:
-                ag_name = ag.get("agentName", "bedrock-agent")
-                wkey = f"live-bedrock-{ag.get('agentId', ag_name).lower()}"
-                ag_guardrails: List[str] = []
-                gr_cfg = ag.get("guardrailConfiguration")
-                if isinstance(gr_cfg, dict) and gr_cfg.get("guardrailIdentifier"):
-                    ag_guardrails.append(str(gr_cfg["guardrailIdentifier"]))
-                live_entries[wkey] = {
-                    "workload_key": wkey,
-                    "discovery_source": "live_aws_api",
-                    "s3_uris": [],
-                    "otel_traces": [],
-                    "aws_account_id": account_id,
-                    "aws_region": region,
-                    "manifest": {
-                        "workload_key": wkey,
-                        "name": ag_name,
-                        "description": ag.get("description", "Live Amazon Bedrock Agent discovered via AWS API"),
-                        "business_unit": "Cloud Platform",
-                        "aws_service": "bedrock-agent",
-                        "aws_resource_arns": [
-                            f"arn:aws:bedrock:{region}:{account_id}:agent/{ag.get('agentId', '')}"
-                        ],
-                        "guardrails_configured": ag_guardrails,
-                        "runtime_framework": "aws-bedrock-agent",
-                        "orchestration_pattern": "bedrock_agent_loop",
-                        "iam_permission_scope": "read_write",
-                        "monitoring_enabled": True,
-                    },
-                }
-        except ClientError as exc:
-            local_warn.append(
-                f"Live bedrock-agent probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-            )
-        except Exception as exc:
-            local_warn.append(f"Live bedrock-agent probe note: {exc}")
+        # Wave 1: Run all independent AWS live API probes concurrently.
+        with ThreadPoolExecutor(max_workers=11) as wave1_pool:
+            f_ba = wave1_pool.submit(_probe_bedrock_agents, aws_clients["bedrock-agent"], account_id, region, max_pages)
+            f_kb = wave1_pool.submit(_probe_bedrock_kbs, aws_clients["bedrock-agent"], account_id, region, max_pages)
+            f_br = wave1_pool.submit(_probe_bedrock_guardrails_and_logging, aws_clients["bedrock"], max_pages)
+            f_sm = wave1_pool.submit(_probe_sagemaker_endpoints, aws_clients["sagemaker"], account_id, region, max_pages)
+            f_iam = wave1_pool.submit(_probe_iam_principals, aws_clients.get("iam"), account_id, region)
+            f_lam = wave1_pool.submit(_probe_lambda_list, aws_clients["lambda"], max_pages)
+            f_ecs = wave1_pool.submit(_probe_ecs_descriptions, aws_clients.get("ecs"))
+            f_sfn = wave1_pool.submit(_probe_sfn_descriptions, aws_clients.get("stepfunctions"))
+            f_apigw = wave1_pool.submit(_probe_apigw_raw, aws_clients.get("apigateway"), aws_clients.get("apigatewayv2"))
+            f_ct = wave1_pool.submit(_probe_cloudtrail, aws_clients.get("cloudtrail"))
 
-        # 2. Bedrock Knowledge Bases (paginated; maps to rag_pipeline non-agent workloads)
-        try:
-            ba = aws_clients["bedrock-agent"]
-            kbs: List[Dict[str, Any]] = []
-            next_token = None
-            for _ in range(max_pages):
-                req_kwargs = {"maxResults": 20}
-                if next_token:
-                    req_kwargs["nextToken"] = next_token
-                kb_resp = ba.list_knowledge_bases(**req_kwargs)
-                kbs.extend(kb_resp.get("knowledgeBaseSummaries", []) or [])
-                next_token = kb_resp.get("nextToken")
-                if not next_token:
-                    break
-            probe_ok["bedrock_kb"] = True
-            counts["bedrock_knowledge_bases"] = len(kbs)
-            for kb in kbs:
-                kb_id = kb.get("knowledgeBaseId", "kb")
-                kb_name = kb.get("name", kb_id)
-                wkey = f"live-bedrock-kb-{kb_id.lower()}"
-                live_entries[wkey] = {
-                    "workload_key": wkey,
-                    "discovery_source": "live_aws_api",
-                    "s3_uris": [],
-                    "otel_traces": [],
-                    "aws_account_id": account_id,
-                    "aws_region": region,
-                    "manifest": {
-                        "workload_key": wkey,
-                        "name": kb_name,
-                        "description": kb.get("description", "Live Amazon Bedrock Knowledge Base discovered via AWS API"),
-                        "business_unit": "Knowledge & Search",
-                        "aws_service": "bedrock-knowledge-base",
-                        "aws_resource_arns": [
-                            f"arn:aws:bedrock:{region}:{account_id}:knowledge-base/{kb_id}"
-                        ],
-                        "runtime_framework": "bedrock-knowledge-base",
-                        "orchestration_pattern": "static_rag",
-                        "iam_permission_scope": "read_only",
-                        "monitoring_enabled": True,
-                    },
-                }
-        except ClientError as exc:
-            local_warn.append(
-                f"Live bedrock-knowledge-bases probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-            )
-        except Exception as exc:
-            local_warn.append(f"Live bedrock-knowledge-bases probe note: {exc}")
+            logs_client = aws_clients["logs"]
 
-        # 3. Bedrock Guardrails (paginated)
-        try:
-            br = aws_clients["bedrock"]
-            grs: List[Dict[str, Any]] = []
-            next_token = None
-            for _ in range(max_pages):
-                req_kwargs = {"maxResults": 20}
-                if next_token:
-                    req_kwargs["nextToken"] = next_token
-                gr_resp = br.list_guardrails(**req_kwargs)
-                grs.extend(gr_resp.get("guardrails", []) or [])
-                next_token = gr_resp.get("nextToken")
-                if not next_token:
-                    break
-            probe_ok["bedrock_guardrails"] = True
-            counts["bedrock_guardrails"] = len(grs)
-            for gr in grs:
-                if gr.get("name"):
-                    discovered_guardrails.append(str(gr["name"]))
-        except ClientError as exc:
-            local_warn.append(
-                f"Live bedrock-guardrails probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-            )
-        except Exception as exc:
-            local_warn.append(f"Live bedrock-guardrails probe note: {exc}")
+            def _list_cw_lgs() -> Tuple[List[str], List[str]]:
+                lgs: List[str] = []
+                w: List[str] = []
+                try:
+                    lg_pag = logs_client.get_paginator("describe_log_groups")
+                    for page in lg_pag.paginate():
+                        for lg in page.get("logGroups", []) or []:
+                            lgs.append(str(lg.get("logGroupName") or ""))
+                        if len(lgs) >= 1000:
+                            break
+                except ClientError as exc:
+                    w.append(f"Live egress/wild log probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+                except Exception as exc:
+                    w.append(f"Live egress/wild log probe note: {exc}")
+                return lgs, w
 
-        # 4. SageMaker Endpoints (paginated)
-        try:
-            sm = aws_clients["sagemaker"]
-            endpoints: List[Dict[str, Any]] = []
-            next_token = None
-            for _ in range(max_pages):
-                req_kwargs = {"MaxResults": 20}
-                if next_token:
-                    req_kwargs["NextToken"] = next_token
-                resp = sm.list_endpoints(**req_kwargs)
-                endpoints.extend(resp.get("Endpoints", []) or [])
-                next_token = resp.get("NextToken")
-                if not next_token:
-                    break
-            probe_ok["sagemaker"] = True
-            counts["sagemaker_endpoints"] = len(endpoints)
-            for ep in endpoints:
-                ep_name = ep.get("EndpointName", "sagemaker-endpoint")
-                wkey = f"live-sagemaker-{ep_name.lower()}"
-                live_entries[wkey] = {
-                    "workload_key": wkey,
-                    "discovery_source": "live_aws_api",
-                    "s3_uris": [],
-                    "otel_traces": [],
-                    "aws_account_id": account_id,
-                    "aws_region": region,
-                    "manifest": {
-                        "workload_key": wkey,
-                        "name": ep_name,
-                        "description": f"Live Amazon SageMaker Endpoint ({ep.get('EndpointStatus', 'InService')})",
-                        "business_unit": "ML Platform",
-                        "aws_service": "sagemaker",
-                        "aws_resource_arns": [ep.get("EndpointArn", "")],
-                        "runtime_framework": "sagemaker-endpoint",
-                        "orchestration_pattern": "stateless_inference",
-                        "iam_permission_scope": "read_only",
-                        "monitoring_enabled": True,
-                    },
-                }
-        except ClientError as exc:
-            local_warn.append(
-                f"Live sagemaker probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-            )
-        except Exception as exc:
-            local_warn.append(f"Live sagemaker probe note: {exc}")
+            f_cw_lgs = wave1_pool.submit(_list_cw_lgs)
 
-        # 4b. IAM Roles & Users granting AI permissions (for correlation + standalone shadow principals)
-        ai_role_actions: Dict[str, List[str]] = {}
+            ba_entries, ba_cnt, ba_ok, ba_w = f_ba.result()
+            kb_entries, kb_cnt, kb_ok, kb_w = f_kb.result()
+            gr_list, gr_cnt, gr_ok, bedrock_log_groups, br_w = f_br.result()
+            sm_entries, sm_cnt, sm_ok, sm_w = f_sm.result()
+            ai_role_actions, iam_candidate_entries, iam_cnt, iam_ok, iam_w = f_iam.result()
+            fns, lam_ok, lam_w = f_lam.result()
+            ecs_described, ecs_ok, ecs_w = f_ecs.result()
+            sfn_described, sfn_ok, sfn_w = f_sfn.result()
+            v2_apis, v1_apis, apigw_ok, apigw_w = f_apigw.result()
+            ct_entries, ct_cnt, ct_ok, ct_w = f_ct.result()
+            all_lgs, cw_list_w = f_cw_lgs.result()
+
+        live_entries.update(ba_entries)
+        live_entries.update(kb_entries)
+        live_entries.update(sm_entries)
+        for wkey, entry in ct_entries.items():
+            entry["aws_account_id"] = account_id
+            entry["aws_region"] = region
+            live_entries.setdefault(wkey, entry)
+        discovered_guardrails.extend(gr_list)
+
+        counts["bedrock_agents"] = ba_cnt
+        counts["bedrock_knowledge_bases"] = kb_cnt
+        counts["bedrock_guardrails"] = gr_cnt
+        counts["sagemaker_endpoints"] = sm_cnt
+        counts["iam_ai_roles"] = iam_cnt
+        counts["cloudtrail_invocations"] = ct_cnt
+
+        probe_ok["bedrock_agents"] = ba_ok
+        probe_ok["bedrock_kb"] = kb_ok
+        probe_ok["bedrock_guardrails"] = gr_ok
+        probe_ok["sagemaker"] = sm_ok
+        probe_ok["iam"] = iam_ok
+        probe_ok["lambda"] = lam_ok
+        probe_ok["ecs"] = ecs_ok
+        probe_ok["stepfunctions"] = sfn_ok
+        probe_ok["apigateway"] = apigw_ok
+        probe_ok["cloudtrail"] = ct_ok
+
+        for wl in (ba_w, kb_w, br_w, sm_w, iam_w, lam_w, ecs_w, sfn_w, apigw_w, ct_w, cw_list_w):
+            local_warn.extend(wl)
+
         claimed_role_arns: set[str] = set()
-        iam_candidate_entries: Dict[str, Tuple[str, Dict[str, Any]]] = {}
-        iam_client = aws_clients.get("iam")
-        if iam_client is not None:
-            try:
-                roles_list: List[Dict[str, Any]] = []
-                marker_iam: str | None = None
-                for _ in range(10):
-                    rq: Dict[str, Any] = {"MaxItems": 100}
-                    if marker_iam:
-                        rq["Marker"] = marker_iam
-                    r_resp = iam_client.list_roles(**rq)
-                    roles_list.extend(r_resp.get("Roles", []) or [])
-                    if not r_resp.get("IsTruncated"):
-                        break
-                    marker_iam = r_resp.get("Marker")
-
-                for role in roles_list:
-                    r_name = str(role.get("RoleName") or "")
-                    r_arn = str(role.get("Arn") or "")
-                    r_path = str(role.get("Path") or "")
-                    if "/aws-service-role/" in r_path or r_name.startswith("AWSServiceRoleFor"):
-                        continue
-                    actions_found: List[str] = []
-                    try:
-                        for pol_name in iam_client.list_role_policies(RoleName=r_name).get("PolicyNames", []) or []:
-                            pdoc = iam_client.get_role_policy(RoleName=r_name, PolicyName=pol_name).get("PolicyDocument")
-                            actions_found.extend(_extract_ai_actions_from_policy_doc(pdoc))
-                    except ClientError as exc:
-                        logger.debug(
-                            "IAM inline policy lookup skipped for role %s: %s",
-                            r_name,
-                            exc,
-                            extra={"stage": "iam_inline_policies", "resource": r_arn or r_name},
-                        )
-                    try:
-                        for att in iam_client.list_attached_role_policies(RoleName=r_name).get("AttachedPolicies", []) or []:
-                            p_name = str(att.get("PolicyName") or "")
-                            p_arn = str(att.get("PolicyArn") or "")
-                            if any(k in p_name.lower() for k in ("bedrock", "sagemaker")):
-                                actions_found.append(f"attached:{p_name}")
-                            elif ":iam::aws:policy/" not in p_arn and hasattr(iam_client, "get_policy"):
-                                try:
-                                    ver_id = iam_client.get_policy(PolicyArn=p_arn).get("Policy", {}).get("DefaultVersionId")
-                                    if ver_id:
-                                        vdoc = iam_client.get_policy_version(PolicyArn=p_arn, VersionId=ver_id).get("PolicyVersion", {}).get("Document")
-                                        actions_found.extend(_extract_ai_actions_from_policy_doc(vdoc))
-                                except ClientError as exc:
-                                    logger.debug(
-                                        "IAM policy version lookup skipped for %s: %s",
-                                        p_arn,
-                                        exc,
-                                        extra={"stage": "iam_policy_version", "resource": p_arn},
-                                    )
-                    except ClientError as exc:
-                        logger.debug(
-                            "IAM attached policy list skipped for role %s: %s",
-                            r_name,
-                            exc,
-                            extra={"stage": "iam_attached_policies", "resource": r_arn or r_name},
-                        )
-
-                    actions_found = sorted(set(actions_found))
-                    if actions_found and r_arn:
-                        ai_role_actions[r_arn] = actions_found
-                        counts["iam_ai_roles"] += 1
-                        wkey = f"shadow-iam-{_slugify_key(r_name)}"
-                        iam_candidate_entries[wkey] = (
-                            r_arn,
-                            {
-                                "workload_key": wkey,
-                                "discovery_source": "iam_ai_principal",
-                                "s3_uris": [],
-                                "otel_traces": [],
-                                "aws_account_id": account_id,
-                                "aws_region": region,
-                                "shadow_signals": [f"iam_action:{a}" for a in actions_found[:5]],
-                                "manifest": {
-                                    "workload_key": wkey,
-                                    "name": r_name,
-                                    "description": f"Shadow IAM Role granting AI permissions ({', '.join(actions_found[:3])}) without registered manifest.",
-                                    "business_unit": "Unassigned (Shadow AI)",
-                                    "owner_email": "",
-                                    "aws_service": "iam",
-                                    "aws_resource_arns": [r_arn],
-                                    "runtime_framework": "iam-principal",
-                                    "orchestration_pattern": "single_shot_llm",
-                                    "iam_permission_scope": "read_write",
-                                    "impact_assessment_status": "not_started",
-                                    "monitoring_enabled": False,
-                                },
-                            },
-                        )
-                probe_ok["iam"] = True
-            except ClientError as exc:
-                local_warn.append(
-                    f"Live iam probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-                )
-            except Exception as exc:
-                local_warn.append(f"Live iam probe note: {exc}")
-
-        # 5. Lambda Functions (paginated; safe env-key-name-only + layer/description + IAM role correlation)
         discovered_ai_lambda_arns: set[str] = set()
-        try:
+
+        # Wave 2A: Lambda correlation + deduplicated layer/CodeSha256 zip inspection.
+        if lam_ok:
             lam = aws_clients["lambda"]
-            fns: List[Dict[str, Any]] = []
-            marker: str | None = None
-            for _ in range(max_pages):
-                req_kwargs = {"MaxItems": 50}
-                if marker:
-                    req_kwargs["Marker"] = marker
-                resp = lam.list_functions(**req_kwargs)
-                fns.extend(resp.get("Functions", []) or [])
-                marker = resp.get("NextMarker")
-                if not marker:
-                    break
-            probe_ok["lambda"] = True
             counts["lambda_functions"] = len(fns)
-            layer_ai_cache: Dict[str, List[str]] = {}
+            pre_markers: Dict[str, List[str]] = {}
             for fn in fns:
-                is_ai, markers = _inspect_lambda_for_ai(fn, ai_role_actions=ai_role_actions)
+                _, m0 = _inspect_lambda_for_ai(fn, ai_role_actions=ai_role_actions)
+                pre_markers[str(fn.get("FunctionName", ""))] = m0
+
+            distinct_layers = sorted(
+                {str(layer.get("Arn") or "") for fn in fns for layer in (fn.get("Layers") or []) if layer.get("Arn")}
+            )
+            layer_results: Dict[str, List[str]] = {}
+            if distinct_layers:
+                with ThreadPoolExecutor(max_workers=min(8, len(distinct_layers))) as pool:
+                    for l_arn, res in zip(distinct_layers, pool.map(lambda a: _inspect_lambda_layer_zip(lam, a), distinct_layers)):
+                        layer_results[l_arn] = res
+
+            def _needs_code_scan(f: Dict[str, Any]) -> bool:
+                has_layer_hit = any(layer_results.get(str(la.get("Arn") or "")) for la in (f.get("Layers") or []))
+                return not pre_markers.get(str(f.get("FunctionName", ""))) and not has_layer_hit
+
+            scan_targets = [f for f in fns if _needs_code_scan(f)]
+            # Deduplicate by CodeSha256 so identical deployment zips (e.g. 100 microservices) are fetched once.
+            unique_sha_reps: Dict[str, Dict[str, Any]] = {}
+            unhashed_targets: List[Dict[str, Any]] = []
+            for f in scan_targets:
+                sha = str(f.get("CodeSha256") or "")
+                if sha:
+                    unique_sha_reps.setdefault(sha, f)
+                else:
+                    unhashed_targets.append(f)
+            dedup_targets = list(unique_sha_reps.values()) + unhashed_targets
+            sha_results: Dict[str, List[str]] = {}
+            unhashed_results: Dict[str, List[str]] = {}
+            if dedup_targets:
+                with ThreadPoolExecutor(max_workers=min(16, len(dedup_targets))) as pool:
+                    for f, res in zip(
+                        dedup_targets,
+                        pool.map(
+                            lambda f: _inspect_lambda_code_zip(lam, str(f.get("FunctionName", "")), str(f.get("CodeSha256") or "")),
+                            dedup_targets,
+                        ),
+                    ):
+                        sha = str(f.get("CodeSha256") or "")
+                        if sha:
+                            sha_results[sha] = res
+                        else:
+                            unhashed_results[str(f.get("FunctionName", ""))] = res
+
+            for fn in fns:
                 fn_name = str(fn.get("FunctionName", "lambda-ai"))
+                markers = list(pre_markers.get(fn_name, []))
                 for layer in fn.get("Layers") or []:
-                    l_arn = str(layer.get("Arn") or "")
-                    if not l_arn:
-                        continue
-                    if l_arn not in layer_ai_cache:
-                        layer_ai_cache[l_arn] = _inspect_lambda_layer_zip(lam, l_arn)
-                    if layer_ai_cache[l_arn]:
-                        markers = sorted(set(markers) | set(layer_ai_cache[l_arn]))
-                if not markers:
-                    code_markers = _inspect_lambda_code_zip(lam, fn_name)
-                    if code_markers:
-                        markers = sorted(set(markers) | set(code_markers))
-                is_ai = bool(markers)
-                if is_ai:
+                    markers.extend(layer_results.get(str(layer.get("Arn") or ""), []))
+                sha = str(fn.get("CodeSha256") or "")
+                markers.extend(sha_results.get(sha, []) if sha else unhashed_results.get(fn_name, []))
+                markers = sorted(set(markers))
+                if markers:
                     counts["lambda_ai_detected"] += 1
                     fn_arn = str(fn.get("FunctionArn", ""))
                     if fn_arn:
@@ -1198,9 +1553,7 @@ def collect_live_aws_probes(
                     wkey = f"live-lambda-{fn_name.lower()}"
                     meta_text = f"{fn_name} {fn.get('Description', '')}".lower()
                     is_agentic_marker = any(
-                        tok in m.lower()
-                        for m in markers
-                        for tok in (*_LAMBDA_AGENT_MARKER_TOKENS, "langchain")
+                        tok in m.lower() for m in markers for tok in (*_LAMBDA_AGENT_MARKER_TOKENS, "langchain")
                     ) or any(tok in meta_text for tok in _LAMBDA_AGENT_MARKER_TOKENS)
                     has_iam_ai = any(m.startswith("iam_role:") for m in markers)
                     live_entries[wkey] = {
@@ -1224,342 +1577,181 @@ def collect_live_aws_probes(
                             "aws_service": "lambda",
                             "aws_resource_arns": [fn_arn] if fn_arn else [],
                             "runtime_framework": str(fn.get("Runtime", "aws-lambda")),
-                            "orchestration_pattern": "agent_loop"
-                            if is_agentic_marker
-                            else "single_shot_llm",
-                            "iam_permission_scope": "read_write"
-                            if (is_agentic_marker or has_iam_ai)
-                            else "read_only",
+                            "orchestration_pattern": "agent_loop" if is_agentic_marker else "single_shot_llm",
+                            "iam_permission_scope": "read_write" if (is_agentic_marker or has_iam_ai) else "read_only",
                             "impact_assessment_status": "not_started",
                             "monitoring_enabled": False,
                         },
                     }
-        except ClientError as exc:
-            local_warn.append(
-                f"Live lambda probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-            )
-        except Exception as exc:
-            local_warn.append(f"Live lambda probe note: {exc}")
 
-        # 6. ECS Task Definitions (ACTIVE, latest revision per family; env key names + image + taskRoleArn)
-        ecs_client = aws_clients.get("ecs")
-        if ecs_client is not None:
-            try:
-                td_arns: List[str] = []
-                next_tok: str | None = None
-                for _ in range(5):
-                    ek: Dict[str, Any] = {"status": "ACTIVE", "maxResults": 50}
-                    if next_tok:
-                        ek["nextToken"] = next_tok
-                    eresp = ecs_client.list_task_definitions(**ek)
-                    td_arns.extend(eresp.get("taskDefinitionArns", []) or [])
-                    next_tok = eresp.get("nextToken")
-                    if not next_tok or len(td_arns) >= 50:
+        # Wave 2B: ECS Task Definitions correlation
+        for fam, td_arn, td in ecs_described:
+            ecs_markers: List[str] = []
+            t_role = str(td.get("taskRoleArn") or "")
+            if t_role and t_role in ai_role_actions:
+                ecs_markers.append(f"iam_role:{ai_role_actions[t_role][0]}")
+                claimed_role_arns.add(t_role)
+            for cdef in td.get("containerDefinitions", []) or []:
+                img = str(cdef.get("image") or "").lower()
+                for kw in _ECS_AI_IMAGE_KEYWORDS:
+                    if kw in img:
+                        ecs_markers.append(f"image:{kw}")
                         break
-                latest_by_family: Dict[str, str] = {}
-                for arn in td_arns[:50]:
-                    fam = arn.split("/")[-1].rsplit(":", 1)[0]
-                    latest_by_family[fam] = arn
-                for fam, td_arn in latest_by_family.items():
-                    try:
-                        td = ecs_client.describe_task_definition(taskDefinition=td_arn).get("taskDefinition") or {}
-                    except ClientError as exc:
-                        logger.debug(
-                            "ECS describe_task_definition skipped for %s: %s",
-                            td_arn,
-                            exc,
-                            extra={"stage": "ecs_describe_task_definition", "resource": td_arn},
-                        )
-                        continue
-                    ecs_markers: List[str] = []
-                    t_role = str(td.get("taskRoleArn") or "")
-                    if t_role and t_role in ai_role_actions:
-                        ecs_markers.append(f"iam_role:{ai_role_actions[t_role][0]}")
-                        claimed_role_arns.add(t_role)
-                    for cdef in td.get("containerDefinitions", []) or []:
-                        img = str(cdef.get("image") or "").lower()
-                        for kw in _ECS_AI_IMAGE_KEYWORDS:
-                            if kw in img:
-                                ecs_markers.append(f"image:{kw}")
-                                break
-                        for env_item in cdef.get("environment", []) or []:
-                            ekey = str(env_item.get("name") or "").upper()
-                            if any(ekey.startswith(pref) or ekey == pref for pref in _LAMBDA_AI_ENV_KEY_PREFIXES):
-                                ecs_markers.append(f"env_key:{ekey}")
-                        for sec_item in cdef.get("secrets", []) or []:
-                            skey = str(sec_item.get("name") or "").upper()
-                            if any(skey.startswith(pref) or skey == pref for pref in _LAMBDA_AI_ENV_KEY_PREFIXES):
-                                ecs_markers.append(f"secret_key:{skey}")
-                        cmd_parts = list(cdef.get("entryPoint") or []) + list(cdef.get("command") or [])
-                        cmd_str = " ".join(str(p) for p in cmd_parts).lower()
-                        if cmd_str:
-                            for tok in (
-                                "langgraph",
-                                "langchain",
-                                "crewai",
-                                "autogen",
-                                "vllm",
-                                "ollama",
-                                "litellm",
-                                "strands",
-                                "openai",
-                                "anthropic",
-                                "bedrock",
-                            ):
-                                if tok in cmd_str:
-                                    ecs_markers.append(f"cmd:{tok}")
-                    if ecs_markers:
-                        counts["ecs_ai_tasks"] += 1
-                        wkey = f"live-ecs-{_slugify_key(fam)}"
-                        is_ecs_agent = any(
-                            tok in m.lower()
-                            for m in ecs_markers
-                            for tok in ("langchain", "langgraph", "agent", "crewai", "autogen", "strands")
-                        )
-                        live_entries[wkey] = {
-                            "workload_key": wkey,
-                            "discovery_source": "ecs_task_def",
-                            "s3_uris": [],
-                            "otel_traces": [],
-                            "aws_account_id": account_id,
-                            "aws_region": region,
-                            "shadow_signals": sorted(set(ecs_markers)),
-                            "manifest": {
-                                "workload_key": wkey,
-                                "name": fam,
-                                "description": f"Wild ECS Task Definition detected via {', '.join(sorted(set(ecs_markers))[:3])}",
-                                "business_unit": "Unassigned (Shadow AI)",
-                                "owner_email": "",
-                                "aws_service": "ecs",
-                                "aws_resource_arns": [td_arn],
-                                "runtime_framework": "aws-ecs",
-                                "orchestration_pattern": "agent_loop"
-                                if is_ecs_agent
-                                else "single_shot_llm",
-                                "iam_permission_scope": "read_write" if t_role in ai_role_actions else "read_only",
-                                "impact_assessment_status": "not_started",
-                                "monitoring_enabled": False,
-                            },
-                        }
-                probe_ok["ecs"] = True
-            except ClientError as exc:
-                local_warn.append(
-                    f"Live ecs probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-                )
-            except Exception as exc:
-                local_warn.append(f"Live ecs probe note: {exc}")
+                for env_item in cdef.get("environment", []) or []:
+                    ekey = str(env_item.get("name") or "").upper()
+                    if any(ekey.startswith(pref) or ekey == pref for pref in _LAMBDA_AI_ENV_KEY_PREFIXES):
+                        ecs_markers.append(f"env_key:{ekey}")
+                for sec_item in cdef.get("secrets", []) or []:
+                    skey = str(sec_item.get("name") or "").upper()
+                    if any(skey.startswith(pref) or skey == pref for pref in _LAMBDA_AI_ENV_KEY_PREFIXES):
+                        ecs_markers.append(f"secret_key:{skey}")
+                cmd_parts = list(cdef.get("entryPoint") or []) + list(cdef.get("command") or [])
+                cmd_str = " ".join(str(p) for p in cmd_parts).lower()
+                if cmd_str:
+                    for tok in ("langgraph", "langchain", "crewai", "autogen", "vllm", "ollama", "litellm", "strands", "openai", "anthropic", "bedrock"):
+                        if tok in cmd_str:
+                            ecs_markers.append(f"cmd:{tok}")
+            if ecs_markers:
+                counts["ecs_ai_tasks"] += 1
+                wkey = f"live-ecs-{_slugify_key(fam)}"
+                is_ecs_agent = any(tok in m.lower() for m in ecs_markers for tok in ("langchain", "langgraph", "agent", "crewai", "autogen", "strands"))
+                live_entries[wkey] = {
+                    "workload_key": wkey,
+                    "discovery_source": "ecs_task_def",
+                    "s3_uris": [],
+                    "otel_traces": [],
+                    "aws_account_id": account_id,
+                    "aws_region": region,
+                    "shadow_signals": sorted(set(ecs_markers)),
+                    "manifest": {
+                        "workload_key": wkey,
+                        "name": fam,
+                        "description": f"Wild ECS Task Definition detected via {', '.join(sorted(set(ecs_markers))[:3])}",
+                        "business_unit": "Unassigned (Shadow AI)",
+                        "owner_email": "",
+                        "aws_service": "ecs",
+                        "aws_resource_arns": [td_arn],
+                        "runtime_framework": "aws-ecs",
+                        "orchestration_pattern": "agent_loop" if is_ecs_agent else "single_shot_llm",
+                        "iam_permission_scope": "read_write" if t_role in ai_role_actions else "read_only",
+                        "impact_assessment_status": "not_started",
+                        "monitoring_enabled": False,
+                    },
+                }
 
-        # 7. Step Functions State Machines (ASL definition scanning for Bedrock/SageMaker/AI Lambdas)
-        sfn_client = aws_clients.get("stepfunctions")
-        if sfn_client is not None:
-            try:
-                sms: List[Dict[str, Any]] = []
-                next_tok = None
-                for _ in range(5):
-                    sk: Dict[str, Any] = {"maxResults": 50}
-                    if next_tok:
-                        sk["nextToken"] = next_tok
-                    sresp = sfn_client.list_state_machines(**sk)
-                    sms.extend(sresp.get("stateMachines", []) or [])
-                    next_tok = sresp.get("nextToken")
-                    if not next_tok or len(sms) >= 50:
-                        break
-                for sm_item in sms[:50]:
-                    sm_arn = str(sm_item.get("stateMachineArn") or "")
-                    sm_name = str(sm_item.get("name") or "sfn-ai")
-                    try:
-                        sm_desc = sfn_client.describe_state_machine(stateMachineArn=sm_arn)
-                    except ClientError as exc:
-                        logger.debug(
-                            "StepFunctions describe_state_machine skipped for %s: %s",
-                            sm_arn,
-                            exc,
-                            extra={"stage": "stepfunctions_describe", "resource": sm_arn},
-                        )
-                        continue
-                    sfn_role = str(sm_desc.get("roleArn") or "")
-                    defn_str = str(sm_desc.get("definition") or "")
-                    defn_l = defn_str.lower()
-                    sfn_markers: List[str] = []
-                    for pat in ("bedrock:invokemodel", "bedrock:invokeagent", "sagemaker:invokeendpoint", "sagemaker:createtransformjob"):
-                        if pat in defn_l:
-                            sfn_markers.append(f"asl:{pat}")
-                    for l_arn in discovered_ai_lambda_arns:
-                        if l_arn and l_arn.lower() in defn_l:
-                            sfn_markers.append(f"asl_lambda:{l_arn.split(':')[-1]}")
-                    if sfn_markers:
-                        if sfn_role:
-                            claimed_role_arns.add(sfn_role)
-                        counts["stepfunctions_ai"] += 1
-                        wkey = f"live-sfn-{_slugify_key(sm_name)}"
-                        live_entries[wkey] = {
-                            "workload_key": wkey,
-                            "discovery_source": "step_functions",
-                            "s3_uris": [],
-                            "otel_traces": [],
-                            "aws_account_id": account_id,
-                            "aws_region": region,
-                            "shadow_signals": sorted(set(sfn_markers)),
-                            "manifest": {
-                                "workload_key": wkey,
-                                "name": sm_name,
-                                "description": f"AWS Step Functions AI workflow detected via {', '.join(sfn_markers[:3])}",
-                                "business_unit": "Unassigned (Shadow AI)",
-                                "owner_email": "",
-                                "aws_service": "stepfunctions",
-                                "aws_resource_arns": [sm_arn],
-                                "runtime_framework": "aws-step-functions",
-                                "orchestration_pattern": "step_functions_agent_workflow"
-                                if _asl_has_agent_loop(defn_str)
-                                else "single_shot_llm",
-                                "iam_permission_scope": "read_write",
-                                "impact_assessment_status": "not_started",
-                                "monitoring_enabled": True,
-                            },
-                        }
-                probe_ok["stepfunctions"] = True
-            except ClientError as exc:
-                local_warn.append(
-                    f"Live stepfunctions probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-                )
-            except Exception as exc:
-                local_warn.append(f"Live stepfunctions probe note: {exc}")
+        # Wave 2C: Step Functions correlation
+        for sm_name, sm_arn, sm_desc in sfn_described:
+            sfn_role = str(sm_desc.get("roleArn") or "")
+            defn_str = str(sm_desc.get("definition") or "")
+            defn_l = defn_str.lower()
+            sfn_markers: List[str] = []
+            for pat in ("bedrock:invokemodel", "bedrock:invokeagent", "sagemaker:invokeendpoint", "sagemaker:createtransformjob"):
+                if pat in defn_l:
+                    sfn_markers.append(f"asl:{pat}")
+            for l_arn in discovered_ai_lambda_arns:
+                if l_arn and l_arn.lower() in defn_l:
+                    sfn_markers.append(f"asl_lambda:{l_arn.split(':')[-1]}")
+            if sfn_markers:
+                if sfn_role:
+                    claimed_role_arns.add(sfn_role)
+                counts["stepfunctions_ai"] += 1
+                wkey = f"live-sfn-{_slugify_key(sm_name)}"
+                live_entries[wkey] = {
+                    "workload_key": wkey,
+                    "discovery_source": "step_functions",
+                    "s3_uris": [],
+                    "otel_traces": [],
+                    "aws_account_id": account_id,
+                    "aws_region": region,
+                    "shadow_signals": sorted(set(sfn_markers)),
+                    "manifest": {
+                        "workload_key": wkey,
+                        "name": sm_name,
+                        "description": f"AWS Step Functions AI workflow detected via {', '.join(sfn_markers[:3])}",
+                        "business_unit": "Unassigned (Shadow AI)",
+                        "owner_email": "",
+                        "aws_service": "stepfunctions",
+                        "aws_resource_arns": [sm_arn],
+                        "runtime_framework": "aws-step-functions",
+                        "orchestration_pattern": "step_functions_agent_workflow" if _asl_has_agent_loop(defn_str) else "single_shot_llm",
+                        "iam_permission_scope": "read_write",
+                        "impact_assessment_status": "not_started",
+                        "monitoring_enabled": True,
+                    },
+                }
 
-        # 8. API Gateway (REST + HTTP APIs fronting Bedrock/SageMaker/AI Lambdas)
-        apigw_v1 = aws_clients.get("apigateway")
-        apigw_v2 = aws_clients.get("apigatewayv2")
-        if apigw_v1 is not None or apigw_v2 is not None:
-            apigw_any_ok = False
-            if apigw_v2 is not None:
-                try:
-                    apis_v2 = apigw_v2.get_apis(MaxResults="50").get("Items", []) or []
-                    apigw_any_ok = True
-                    for api_item in apis_v2:
-                        api_id = str(api_item.get("ApiId") or "")
-                        api_name = str(api_item.get("Name") or api_id)
-                        ints = apigw_v2.get_integrations(ApiId=api_id, MaxResults="50").get("Items", []) or []
-                        matched_uris: List[str] = []
-                        for itg in ints:
-                            uri = str(itg.get("IntegrationUri") or "")
-                            uri_l = uri.lower()
-                            if any(k in uri_l for k in ("bedrock", "sagemaker")) or any(
-                                l_arn.lower() in uri_l for l_arn in discovered_ai_lambda_arns if l_arn
-                            ):
-                                matched_uris.append(uri)
-                        if matched_uris:
-                            counts["apigateway_ai"] += 1
-                            wkey = f"live-apigw-{_slugify_key(api_name)}"
-                            live_entries[wkey] = {
-                                "workload_key": wkey,
-                                "discovery_source": "api_gateway",
-                                "s3_uris": [],
-                                "otel_traces": [],
-                                "aws_account_id": account_id,
-                                "aws_region": region,
-                                "shadow_signals": [f"apigw_integration:{u[:60]}" for u in matched_uris[:3]],
-                                "manifest": {
-                                    "workload_key": wkey,
-                                    "name": api_name,
-                                    "description": f"API Gateway HTTP API fronting AI backend ({matched_uris[0][:80]})",
-                                    "business_unit": "Unassigned (Shadow AI)",
-                                    "owner_email": "",
-                                    "aws_service": "apigateway",
-                                    "aws_resource_arns": [f"arn:aws:apigateway:{region}::/apis/{api_id}"],
-                                    "runtime_framework": "aws-apigateway-v2",
-                                    "orchestration_pattern": "single_shot_llm",
-                                    "iam_permission_scope": "read_only",
-                                    "impact_assessment_status": "not_started",
-                                    "monitoring_enabled": True,
-                                },
-                            }
-                except ClientError as exc:
-                    local_warn.append(
-                        f"Live apigatewayv2 probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-                    )
-                except Exception as exc:
-                    local_warn.append(f"Live apigatewayv2 probe note: {exc}")
-            if apigw_v1 is not None:
-                try:
-                    apis_v1 = apigw_v1.get_rest_apis(limit=50).get("items", []) or []
-                    apigw_any_ok = True
-                    for api_item in apis_v1:
-                        api_id = str(api_item.get("id") or "")
-                        api_name = str(api_item.get("name") or api_id)
-                        if any(k in api_name.lower() for k in ("ai", "llm", "bedrock", "agent", "rag", "ml")):
-                            counts["apigateway_ai"] += 1
-                            wkey = f"live-apigw-{_slugify_key(api_name)}"
-                            if wkey not in live_entries:
-                                live_entries[wkey] = {
-                                    "workload_key": wkey,
-                                    "discovery_source": "api_gateway",
-                                    "s3_uris": [],
-                                    "otel_traces": [],
-                                    "aws_account_id": account_id,
-                                    "aws_region": region,
-                                    "shadow_signals": [f"apigw_rest:{api_name}"],
-                                    "manifest": {
-                                        "workload_key": wkey,
-                                        "name": api_name,
-                                        "description": f"API Gateway REST API ({api_name}) with AI naming signal",
-                                        "business_unit": "Unassigned (Shadow AI)",
-                                        "owner_email": "",
-                                        "aws_service": "apigateway",
-                                        "aws_resource_arns": [f"arn:aws:apigateway:{region}::/restapis/{api_id}"],
-                                        "runtime_framework": "aws-apigateway",
-                                        "orchestration_pattern": "single_shot_llm",
-                                        "iam_permission_scope": "read_only",
-                                        "impact_assessment_status": "not_started",
-                                        "monitoring_enabled": True,
-                                    },
-                                }
-                except ClientError as exc:
-                    local_warn.append(
-                        f"Live apigateway probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-                    )
-                except Exception as exc:
-                    local_warn.append(f"Live apigateway probe note: {exc}")
-            probe_ok["apigateway"] = apigw_any_ok
+        # Wave 2D: API Gateway correlation
+        for api_id, api_name, int_uris in v2_apis:
+            matched_uris = [
+                uri for uri in int_uris
+                if any(k in uri.lower() for k in ("bedrock", "sagemaker"))
+                or any(l_arn.lower() in uri.lower() for l_arn in discovered_ai_lambda_arns if l_arn)
+            ]
+            if matched_uris:
+                counts["apigateway_ai"] += 1
+                wkey = f"live-apigw-{_slugify_key(api_name)}"
+                live_entries[wkey] = {
+                    "workload_key": wkey,
+                    "discovery_source": "api_gateway",
+                    "s3_uris": [],
+                    "otel_traces": [],
+                    "aws_account_id": account_id,
+                    "aws_region": region,
+                    "shadow_signals": [f"apigw_integration:{u[:60]}" for u in matched_uris[:3]],
+                    "manifest": {
+                        "workload_key": wkey,
+                        "name": api_name,
+                        "description": f"API Gateway HTTP API fronting AI backend ({matched_uris[0][:80]})",
+                        "business_unit": "Unassigned (Shadow AI)",
+                        "owner_email": "",
+                        "aws_service": "apigateway",
+                        "aws_resource_arns": [f"arn:aws:apigateway:{region}::/apis/{api_id}"],
+                        "runtime_framework": "aws-apigateway-v2",
+                        "orchestration_pattern": "single_shot_llm",
+                        "iam_permission_scope": "read_only",
+                        "impact_assessment_status": "not_started",
+                        "monitoring_enabled": True,
+                    },
+                }
+        for api_id, api_name in v1_apis:
+            if any(k in api_name.lower() for k in ("ai", "llm", "bedrock", "agent", "rag", "ml")):
+                counts["apigateway_ai"] += 1
+                wkey = f"live-apigw-{_slugify_key(api_name)}"
+                live_entries.setdefault(wkey, {
+                    "workload_key": wkey,
+                    "discovery_source": "api_gateway",
+                    "s3_uris": [],
+                    "otel_traces": [],
+                    "aws_account_id": account_id,
+                    "aws_region": region,
+                    "shadow_signals": [f"apigw_rest:{api_name}"],
+                    "manifest": {
+                        "workload_key": wkey,
+                        "name": api_name,
+                        "description": f"API Gateway REST API ({api_name}) with AI naming signal",
+                        "business_unit": "Unassigned (Shadow AI)",
+                        "owner_email": "",
+                        "aws_service": "apigateway",
+                        "aws_resource_arns": [f"arn:aws:apigateway:{region}::/restapis/{api_id}"],
+                        "runtime_framework": "aws-apigateway",
+                        "orchestration_pattern": "single_shot_llm",
+                        "iam_permission_scope": "read_only",
+                        "impact_assessment_status": "not_started",
+                        "monitoring_enabled": True,
+                    },
+                })
 
-        # Register unclaimed standalone IAM AI principals
+        # Wave 2E: Register unclaimed standalone IAM AI principals
         for wkey, (r_arn, entry) in iam_candidate_entries.items():
             if r_arn not in claimed_role_arns and wkey not in live_entries:
                 live_entries[wkey] = entry
 
-        # 9. Bedrock Model Invocation Logging + 10. VPC/Route53 DNS Egress & Wild CW Logs
-        logs_client = aws_clients["logs"]
-        bedrock_log_groups: set[str] = set()
-        try:
-            br = aws_clients["bedrock"]
-            if hasattr(br, "get_model_invocation_logging_configuration"):
-                cfg_resp = br.get_model_invocation_logging_configuration() or {}
-                lg_cfg = (cfg_resp.get("loggingConfig") or {}).get("cloudWatchConfig") or {}
-                if lg_cfg.get("logGroupName"):
-                    bedrock_log_groups.add(str(lg_cfg["logGroupName"]))
-        except ClientError as exc:
-            local_warn.append(
-                f"Bedrock invocation logging config skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-            )
-        except Exception as exc:
-            logger.debug(
-                "Bedrock model invocation logging configuration probe skipped: %s",
-                exc,
-                extra={"stage": "bedrock_invocation_logging_config", "resource": "bedrock"},
-            )
-
-        try:
-            all_lgs: List[str] = []
-            lg_pag = logs_client.get_paginator("describe_log_groups")
-            for page in lg_pag.paginate():
-                for lg in page.get("logGroups", []) or []:
-                    all_lgs.append(str(lg.get("logGroupName") or ""))
-                if len(all_lgs) >= 1000:
-                    break
+        # Wave 2F: Parallel CloudWatch Bedrock Invocation Logs, Route53 Egress & Wild CW Logs sampling
+        if not cw_list_w:
             if "/aws/bedrock/modelinvocations" in all_lgs:
                 bedrock_log_groups.add("/aws/bedrock/modelinvocations")
 
-            def _sample_recent_log_messages(
-                lg_name: str, limit: int = 25, max_streams: int = 5
-            ) -> List[str]:
+            def _sample_recent_log_messages(lg_name: str, limit: int = 25, max_streams: int = 5) -> List[str]:
                 msgs: List[str] = []
                 if hasattr(logs_client, "describe_log_streams") and hasattr(logs_client, "get_log_events"):
                     st_resp = logs_client.describe_log_streams(
@@ -1568,8 +1760,7 @@ def collect_live_aws_probes(
                         descending=True,
                         limit=max_streams,
                     )
-                    streams = st_resp.get("logStreams", []) or []
-                    for st in streams[:max_streams]:
+                    for st in (st_resp.get("logStreams", []) or [])[:max_streams]:
                         sname = st.get("logStreamName")
                         if not sname:
                             continue
@@ -1585,18 +1776,38 @@ def collect_live_aws_probes(
                     msgs = [str(e.get("message") or "") for e in f_r.get("events", []) or []]
                 return msgs
 
+            cw_targets: List[Tuple[str, bool, bool, bool]] = []
             for b_lg in sorted(bedrock_log_groups):
+                cw_targets.append((b_lg, True, False, False))
+            for lg_name in all_lgs:
+                if not lg_name or lg_name.startswith("/truvanai/ai/") or lg_name in bedrock_log_groups:
+                    continue
+                lg_l = lg_name.lower()
+                is_egress = any(k in lg_l for k in ("route53", "resolver", "flowlog", "vpc", "egress"))
+                is_wild = any(k in lg_l for k in ("ai", "llm", "agent", "rag", "bedrock", "openai", "anthropic", "shadow"))
+                if is_egress or is_wild:
+                    cw_targets.append((lg_name, False, is_egress, is_wild))
+
+            def _fetch_target(item: Tuple[str, bool, bool, bool]) -> Tuple[str, bool, bool, bool, List[str]]:
+                lg_n, is_b, is_e, is_w = item
                 try:
-                    for msg in _sample_recent_log_messages(b_lg, limit=50):
+                    return lg_n, is_b, is_e, is_w, _sample_recent_log_messages(lg_n, limit=50 if is_b else 25)
+                except ClientError as exc:
+                    logger.debug("CW log sampling skipped for %s: %s", lg_n, exc)
+                    return lg_n, is_b, is_e, is_w, []
+
+            sampled_cw: List[Tuple[str, bool, bool, bool, List[str]]] = []
+            if cw_targets:
+                with ThreadPoolExecutor(max_workers=min(8, len(cw_targets))) as pool:
+                    sampled_cw = list(pool.map(_fetch_target, cw_targets))
+
+            for lg_name, is_bedrock_lg, is_egress_lg, is_wild_ai_lg, msgs in sampled_cw:
+                if is_bedrock_lg:
+                    for msg in msgs:
                         try:
                             rec = json.loads(msg)
                         except Exception as exc:
-                            logger.debug(
-                                "Skipping non-JSON Bedrock invocation log line in %s: %s",
-                                b_lg,
-                                exc,
-                                extra={"stage": "bedrock_invocation_log_parse", "resource": b_lg},
-                            )
+                            logger.debug("Skipping non-JSON Bedrock invocation log line in %s: %s", lg_name, exc)
                             continue
                         caller_arn = str(((rec.get("identity") or {}).get("arn")) or "")
                         model_id = str(rec.get("modelId") or "")
@@ -1613,12 +1824,12 @@ def collect_live_aws_probes(
                                 "otel_traces": [],
                                 "aws_account_id": account_id,
                                 "aws_region": region,
-                                "cloudwatch_log_group": b_lg,
+                                "cloudwatch_log_group": lg_name,
                                 "shadow_signals": [f"bedrock_log:{rec.get('operation', 'InvokeModel')}:{model_id}"],
                                 "manifest": {
                                     "workload_key": wkey,
                                     "name": f"BedrockCaller:{caller_short}",
-                                    "description": f"Unregistered Bedrock caller ({caller_arn}) invoking {model_id} in {b_lg}",
+                                    "description": f"Unregistered Bedrock caller ({caller_arn}) invoking {model_id} in {lg_name}",
                                     "business_unit": "Unassigned (Shadow AI)",
                                     "owner_email": "",
                                     "aws_service": "bedrock-runtime",
@@ -1632,33 +1843,6 @@ def collect_live_aws_probes(
                                     "monitoring_enabled": True,
                                 },
                             }
-                except ClientError as exc:
-                    logger.debug(
-                        "Bedrock invocation log sampling skipped for %s: %s",
-                        b_lg,
-                        exc,
-                        extra={"stage": "bedrock_invocation_log_sample", "resource": b_lg},
-                    )
-            probe_ok["bedrock_invocation_logs"] = True
-
-            for lg_name in all_lgs:
-                if not lg_name or lg_name.startswith("/truvanai/ai/") or lg_name in bedrock_log_groups:
-                    continue
-                lg_l = lg_name.lower()
-                is_egress_lg = any(k in lg_l for k in ("route53", "resolver", "flowlog", "vpc", "egress"))
-                is_wild_ai_lg = any(k in lg_l for k in ("ai", "llm", "agent", "rag", "bedrock", "openai", "anthropic", "shadow"))
-                if not (is_egress_lg or is_wild_ai_lg):
-                    continue
-                try:
-                    msgs = _sample_recent_log_messages(lg_name, limit=25)
-                except ClientError as exc:
-                    logger.debug(
-                        "CloudWatch wild/egress log sampling skipped for %s: %s",
-                        lg_name,
-                        exc,
-                        extra={"stage": "cloudwatch_wild_log_sample", "resource": lg_name},
-                    )
-                    continue
                 if is_egress_lg:
                     domains_hit: set[str] = set()
                     for m in msgs:
@@ -1681,32 +1865,31 @@ def collect_live_aws_probes(
                     for dom in sorted(domains_hit):
                         counts["network_llm_egress"] += 1
                         wkey = f"shadow-egress-{_slugify_key(dom)}"
-                        if wkey not in live_entries:
-                            live_entries[wkey] = {
+                        live_entries.setdefault(wkey, {
+                            "workload_key": wkey,
+                            "discovery_source": "network_llm_egress",
+                            "s3_uris": [],
+                            "otel_traces": [],
+                            "aws_account_id": account_id,
+                            "aws_region": region,
+                            "cloudwatch_log_group": lg_name,
+                            "shadow_signals": [f"dns_egress:{dom}"],
+                            "manifest": {
                                 "workload_key": wkey,
-                                "discovery_source": "network_llm_egress",
-                                "s3_uris": [],
-                                "otel_traces": [],
-                                "aws_account_id": account_id,
-                                "aws_region": region,
-                                "cloudwatch_log_group": lg_name,
-                                "shadow_signals": [f"dns_egress:{dom}"],
-                                "manifest": {
-                                    "workload_key": wkey,
-                                    "name": f"ExternalLLM-Egress:{dom}",
-                                    "description": f"VPC/Route53 DNS egress to external LLM provider {dom} observed in {lg_name}",
-                                    "business_unit": "Unassigned (Shadow AI)",
-                                    "owner_email": "",
-                                    "aws_service": "vpc-egress",
-                                    "current_model": "gpt-4o" if "openai" in dom else ("claude-3-5-sonnet" if "anthropic" in dom else "external-llm"),
-                                    "model_provider": dom.split(".")[1] if "." in dom else "external",
-                                    "runtime_framework": "external-http-api",
-                                    "orchestration_pattern": "single_shot_llm",
-                                    "iam_permission_scope": "read_only",
-                                    "impact_assessment_status": "not_started",
-                                    "monitoring_enabled": False,
-                                },
-                            }
+                                "name": f"ExternalLLM-Egress:{dom}",
+                                "description": f"VPC/Route53 DNS egress to external LLM provider {dom} observed in {lg_name}",
+                                "business_unit": "Unassigned (Shadow AI)",
+                                "owner_email": "",
+                                "aws_service": "vpc-egress",
+                                "current_model": "gpt-4o" if "openai" in dom else ("claude-3-5-sonnet" if "anthropic" in dom else "external-llm"),
+                                "model_provider": dom.split(".")[1] if "." in dom else "external",
+                                "runtime_framework": "external-http-api",
+                                "orchestration_pattern": "single_shot_llm",
+                                "iam_permission_scope": "read_only",
+                                "impact_assessment_status": "not_started",
+                                "monitoring_enabled": False,
+                            },
+                        })
                 if is_wild_ai_lg:
                     matched_pats: set[str] = set()
                     for m in msgs:
@@ -1717,81 +1900,31 @@ def collect_live_aws_probes(
                     if matched_pats:
                         counts["cloudwatch_wild_logs"] += 1
                         wkey = f"shadow-cw-{_slugify_key(lg_name)}"
-                        if wkey not in live_entries:
-                            live_entries[wkey] = {
+                        live_entries.setdefault(wkey, {
+                            "workload_key": wkey,
+                            "discovery_source": "cloudwatch_wild_log",
+                            "s3_uris": [],
+                            "otel_traces": [],
+                            "aws_account_id": account_id,
+                            "aws_region": region,
+                            "cloudwatch_log_group": lg_name,
+                            "shadow_signals": [f"wild_log:{p}" for p in sorted(matched_pats)],
+                            "manifest": {
                                 "workload_key": wkey,
-                                "discovery_source": "cloudwatch_wild_log",
-                                "s3_uris": [],
-                                "otel_traces": [],
-                                "aws_account_id": account_id,
-                                "aws_region": region,
-                                "cloudwatch_log_group": lg_name,
-                                "shadow_signals": [f"wild_log:{p}" for p in sorted(matched_pats)],
-                                "manifest": {
-                                    "workload_key": wkey,
-                                    "name": lg_name.strip("/").split("/")[-1],
-                                    "description": f"Wild non-convention CloudWatch log group {lg_name} showing AI SDK calls ({', '.join(sorted(matched_pats)[:3])})",
-                                    "business_unit": "Unassigned (Shadow AI)",
-                                    "owner_email": "",
-                                    "aws_service": "cloudwatch",
-                                    "runtime_framework": "wild-runtime",
-                                    "orchestration_pattern": "single_shot_llm",
-                                    "iam_permission_scope": "read_write",
-                                    "impact_assessment_status": "not_started",
-                                    "monitoring_enabled": True,
-                                },
-                            }
+                                "name": lg_name.strip("/").split("/")[-1],
+                                "description": f"Wild non-convention CloudWatch log group {lg_name} showing AI SDK calls ({', '.join(sorted(matched_pats)[:3])})",
+                                "business_unit": "Unassigned (Shadow AI)",
+                                "owner_email": "",
+                                "aws_service": "cloudwatch",
+                                "runtime_framework": "wild-runtime",
+                                "orchestration_pattern": "single_shot_llm",
+                                "iam_permission_scope": "read_write",
+                                "impact_assessment_status": "not_started",
+                                "monitoring_enabled": True,
+                            },
+                        })
+            probe_ok["bedrock_invocation_logs"] = True
             probe_ok["egress_wild_logs"] = True
-        except ClientError as exc:
-            local_warn.append(
-                f"Live egress/wild log probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-            )
-        except Exception as exc:
-            local_warn.append(f"Live egress/wild log probe note: {exc}")
-
-        # 11. CloudTrail InvokeModel / Converse / InvokeAgent / InvokeEndpoint lookup
-        ct_client = aws_clients.get("cloudtrail")
-        if ct_client is not None:
-            try:
-                for ev_name in ("InvokeModel", "Converse", "InvokeAgent", "InvokeEndpoint"):
-                    ct_resp = ct_client.lookup_events(
-                        LookupAttributes=[{"AttributeKey": "EventName", "AttributeValue": ev_name}],
-                        MaxResults=10,
-                    )
-                    for ev in ct_resp.get("Events", []) or []:
-                        counts["cloudtrail_invocations"] += 1
-                        uname = str(ev.get("Username") or "unknown-caller")
-                        wkey = f"shadow-ct-{_slugify_key(uname)}"
-                        if wkey not in live_entries:
-                            live_entries[wkey] = {
-                                "workload_key": wkey,
-                                "discovery_source": "cloudtrail_invoke",
-                                "s3_uris": [],
-                                "otel_traces": [],
-                                "aws_account_id": account_id,
-                                "aws_region": region,
-                                "shadow_signals": [f"cloudtrail:{ev_name}"],
-                                "manifest": {
-                                    "workload_key": wkey,
-                                    "name": f"CloudTrailCaller:{uname}",
-                                    "description": f"CloudTrail {ev_name} AI invocation by {uname}",
-                                    "business_unit": "Unassigned (Shadow AI)",
-                                    "owner_email": "",
-                                    "aws_service": "cloudtrail",
-                                    "runtime_framework": "aws-sdk-direct",
-                                    "orchestration_pattern": "single_shot_llm",
-                                    "iam_permission_scope": "read_write",
-                                    "impact_assessment_status": "not_started",
-                                    "monitoring_enabled": False,
-                                },
-                            }
-                probe_ok["cloudtrail"] = True
-            except ClientError as exc:
-                local_warn.append(
-                    f"Live cloudtrail probe skipped: {exc.response.get('Error', {}).get('Code', exc)}"
-                )
-            except Exception as exc:
-                local_warn.append(f"Live cloudtrail probe note: {exc}")
 
         for k, v in counts.items():
             probe_span.set_attribute(f"truvanai.live_{k}", v)

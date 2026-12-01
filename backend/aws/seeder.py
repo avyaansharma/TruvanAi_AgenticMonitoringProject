@@ -2049,9 +2049,13 @@ def _write_ground_truth(
         )
 
     gt_path = Path(".truvanai") / "ground_truth.json"
-    gt_path.parent.mkdir(parents=True, exist_ok=True)
-    gt_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
-    return str(gt_path)
+    try:
+        gt_path.parent.mkdir(parents=True, exist_ok=True)
+        gt_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+        return str(gt_path)
+    except OSError as exc:
+        logger.warning("Could not write %s: %s", gt_path, exc)
+        return ""
 
 
 def resolve_bucket_name(account_id: str, region: str, override: str = "") -> str:

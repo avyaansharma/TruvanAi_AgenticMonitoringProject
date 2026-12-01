@@ -434,3 +434,40 @@ export interface RecommendationsResponse {
   finops?: FinOpsMetrics;
   items: RecommendationItem[];
 }
+
+export interface DetectionPRF {
+  tp: number;
+  fp: number;
+  fn: number;
+  precision: number | null;
+  recall: number | null;
+  f1: number | null;
+}
+
+export interface DetectionAccuracy {
+  correct: number;
+  total: number;
+  accuracy: number | null;
+}
+
+export interface DetectionMiss {
+  name: string;
+  resource_type: string;
+  note: string;
+}
+
+export interface DetectionQualityResponse {
+  available: boolean;
+  reason?: string;
+  phase?: string;
+  generated_at?: string | null;
+  expected_positives?: number;
+  expected_negatives?: number;
+  expected_ambiguous?: number;
+  overall?: DetectionPRF;
+  per_tier?: Record<string, DetectionPRF>;
+  agentic_accuracy?: DetectionAccuracy;
+  risk_tier_accuracy?: DetectionAccuracy;
+  false_positives?: DetectionMiss[];
+  false_negatives?: DetectionMiss[];
+}

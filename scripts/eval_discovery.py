@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -79,7 +80,7 @@ def _prf(tp: int, fp: int, fn: int) -> Dict[str, Any]:
     }
 
 
-def evaluate(gt_path: Path, phase: str) -> Dict[str, Any]:
+def evaluate(gt_path: Path, phase: str, include_missing: bool = False) -> Dict[str, Any]:
     gt_items: List[Dict[str, Any]] = json.loads(gt_path.read_text(encoding="utf-8"))
 
     cfg = get_settings()
@@ -93,10 +94,19 @@ def evaluate(gt_path: Path, phase: str) -> Dict[str, Any]:
     finally:
         engine.dispose()
 
-    # Exclude self-dogfood platform agents from AWS estate evaluation
+    # Exclude self-dogfood platform agents from AWS estate evaluation, and (by default) rows the
+    # crawler itself has reconciled as no-longer-present (same rule the API applies to live counts).
     registry_rows = [
-        r for r in all_rows if r.aws_service != "truvanai-platform"
+        r
+        for r in all_rows
+        if r.aws_service != "truvanai-platform"
+        and (include_missing or r.lifecycle_status != "missing_in_aws")
     ]
+    excluded_missing = sum(
+        1
+        for r in all_rows
+        if r.aws_service != "truvanai-platform" and r.lifecycle_status == "missing_in_aws"
+    )
 
     tp = fp = fn = tn = 0
     per_tier_counts: Dict[int, List[int]] = {0: [0, 0, 0], 1: [0, 0, 0], 2: [0, 0, 0], 3: [0, 0, 0]}
@@ -214,6 +224,8 @@ def evaluate(gt_path: Path, phase: str) -> Dict[str, Any]:
         "expected_negatives": sum(1 for g in gt_items if g.get("label") == "negative"),
         "expected_ambiguous": sum(1 for g in gt_items if g.get("label") == "ambiguous"),
         "registry_discovered_non_platform": len(registry_rows),
+        "excluded_missing_in_aws_rows": excluded_missing,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
         "overall": overall,
         "per_tier": per_tier,
         "agentic_accuracy": {
@@ -244,6 +256,11 @@ def main() -> None:
         default=".truvanai/ground_truth.json",
         help="Path to ground_truth.json",
     )
+    parser.add_argument(
+        "--include-missing",
+        action="store_true",
+        help="Also count rows with lifecycle_status=missing_in_aws (default: excluded).",
+    )
     args = parser.parse_args()
 
     gt_path = Path(args.ground_truth)
@@ -251,11 +268,12 @@ def main() -> None:
         print(f"ERROR: Ground truth file not found at {gt_path}", file=sys.stderr)
         sys.exit(1)
 
-    report = evaluate(gt_path, args.phase)
+    report = evaluate(gt_path, args.phase, include_missing=args.include_missing)
     out_dir = Path("eval")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"report_{args.phase}.json"
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (out_dir / "latest.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     print(f"\nSaved {out_path}", file=sys.stderr)
 

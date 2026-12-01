@@ -38,12 +38,21 @@ import {
   DashboardSkeleton,
 } from "../components/ChartHelpers";
 import { EventBridgeFeed, type TestEventPreset } from "../components/EventBridgeFeed";
-import type { GovernanceEvent, OverviewResponse, RegistryFilterPreset, RegistrySystem, TabId } from "../types";
+import { DetectionQualityPanel } from "../components/DetectionQualityPanel";
+import type {
+  DetectionQualityResponse,
+  GovernanceEvent,
+  OverviewResponse,
+  RegistryFilterPreset,
+  RegistrySystem,
+  TabId,
+} from "../types";
 
 interface OverviewPageProps {
   data: OverviewResponse | null;
   systems: RegistrySystem[];
   events: GovernanceEvent[];
+  detectionQuality?: DetectionQualityResponse | null;
   awsRegion: string;
   loading: boolean;
   databaseConnected: boolean;
@@ -67,6 +76,7 @@ export function OverviewPage({
   data,
   systems,
   events,
+  detectionQuality = null,
   awsRegion,
   loading,
   databaseConnected,
@@ -663,6 +673,8 @@ export function OverviewPage({
           </div>
         </div>
       </div>
+
+      <DetectionQualityPanel report={detectionQuality} />
 
       {/* Executive AWS Footprint + ISO 42001 AIIA & EU AI Act Posture */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

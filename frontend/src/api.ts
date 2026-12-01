@@ -1,6 +1,7 @@
 import type {
   AttestationPayload,
   CrawlActionResponse,
+  DetectionQualityResponse,
   GovernanceEvent,
   HealthResponse,
   JobStatusResponse,
@@ -259,6 +260,8 @@ export const api = {
     request<RecommendationsResponse>("/api/recommendations", { signal }),
   recentEvents: (limit = 20, signal?: AbortSignal) =>
     request<GovernanceEvent[]>(`/api/events/recent?limit=${limit}`, { signal }),
+  detectionQuality: (signal?: AbortSignal) =>
+    request<DetectionQualityResponse>("/api/detection-quality", { signal }),
   sendEventBridgeEvent: (payload: Record<string, unknown>) =>
     request<Record<string, unknown>>("/api/events/aws-eventbridge", {
       method: "POST",

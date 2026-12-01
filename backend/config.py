@@ -81,6 +81,7 @@ class Settings(BaseSettings):
     truvanai_eventbridge_webhook_url: str = Field(default="")
     truvanai_eventbridge_dlq_arn: str = Field(default="")
     truvanai_pricing_catalog_path: str = Field(default="")
+    truvanai_detection_report_path: str = Field(default="")
 
     truvanai_jwt_jwks_url: str = Field(default="")
     truvanai_jwt_issuer: str = Field(default="")

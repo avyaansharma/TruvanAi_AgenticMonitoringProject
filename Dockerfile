@@ -37,6 +37,7 @@ COPY --chown=truvanai:truvanai backend ./backend
 COPY --chown=truvanai:truvanai alembic ./alembic
 COPY --chown=truvanai:truvanai alembic.ini ./alembic.ini
 COPY --chown=truvanai:truvanai scripts/migrate.py ./scripts/migrate.py
+COPY --chown=truvanai:truvanai eval/latest.json ./eval/latest.json
 
 USER truvanai
 

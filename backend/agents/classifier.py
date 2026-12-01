@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Literal, Tuple
 
@@ -1166,14 +1168,19 @@ def classify_and_recommend_batch(
     safe_batch = max(1, min(int(batch_size or 5), 8))
 
     if tracer is not None:
+        from opentelemetry import context as otel_context
         from opentelemetry.trace import SpanKind, Status, StatusCode
     else:
+        otel_context = None  # type: ignore[assignment]
         SpanKind = Status = StatusCode = None  # type: ignore[assignment]
+
+    state_lock = threading.Lock()
 
     def _open_chat_span(initial_model: str, provider_name: str, wkeys: List[str]):
         if tracer is None:
             return contextlib.nullcontext(None)
-        base_attrs = span_attrs_fn() if span_attrs_fn is not None else {}
+        with state_lock:
+            base_attrs = span_attrs_fn() if span_attrs_fn is not None else {}
         return tracer.start_as_current_span(
             f"chat {initial_model}",
             kind=SpanKind.CLIENT,
@@ -1221,8 +1228,9 @@ def classify_and_recommend_batch(
             s_tel["workload_keys"] = [wkey]
             s_tel["gemini_call_made"] = s_tel.get("provider_name") == "gcp.gemini"
             _populate_chat_span(single_span, s_tel)
-        batch_telemetry.append(s_tel)
-        results_by_key[wkey] = single
+        with state_lock:
+            batch_telemetry.append(s_tel)
+            results_by_key[wkey] = single
 
     # Offline / heuristic fast path (zero LLM calls)
     if not settings.gemini_api_key.strip():
@@ -1252,113 +1260,132 @@ def classify_and_recommend_batch(
 
     client = genai_client or genai.Client(api_key=settings.gemini_api_key.strip())
 
-    for start in range(0, len(evidences), safe_batch):
-        chunk = evidences[start : start + safe_batch]
-        chunk_keys = [
-            str(ev.get("workload_key") or (ev.get("manifest") or {}).get("workload_key", ""))
-            for ev in chunk
-        ]
-        indicators_by_key = {
-            wkey: extract_structural_indicators(ev) for wkey, ev in zip(chunk_keys, chunk)
-        }
-        blocks = [
-            _compact_evidence_block(ev, indicators_by_key[wkey])
-            for wkey, ev in zip(chunk_keys, chunk)
-        ]
+    chunks = [evidences[start : start + safe_batch] for start in range(0, len(evidences), safe_batch)]
+    parent_otel_ctx = otel_context.get_current() if otel_context is not None else None
 
-        system_instruction = (
-            f"{_build_audit_rubric_header()}\n"
-            f"Classify ALL {len(chunk)} workloads in the batch and return JSON matching "
-            '{"items": [...]}. Every item MUST preserve its exact `workload_key`.\n'
-        )
-        prompt = (
-            f"Classify all {len(chunk)} workloads in the untrusted evidence batch below.\n"
-            "<UNTRUSTED_EVIDENCE>\n"
-            f"{json.dumps(blocks, separators=(',', ':'))}\n"
-            "</UNTRUSTED_EVIDENCE>\n"
-        )
+    def _process_chunk(chunk: List[Dict[str, Any]]) -> None:
+        nonlocal effective_cfg
+        tok = otel_context.attach(parent_otel_ctx) if (otel_context is not None and parent_otel_ctx is not None) else None
+        try:
+            chunk_keys = [
+                str(ev.get("workload_key") or (ev.get("manifest") or {}).get("workload_key", ""))
+                for ev in chunk
+            ]
+            indicators_by_key = {
+                wkey: extract_structural_indicators(ev) for wkey, ev in zip(chunk_keys, chunk)
+            }
+            blocks = [
+                _compact_evidence_block(ev, indicators_by_key[wkey])
+                for wkey, ev in zip(chunk_keys, chunk)
+            ]
 
-        candidates = _build_candidate_gemini_models(effective_cfg.gemini_model)
-        initial_model = candidates[0] if candidates else (effective_cfg.gemini_model or "gemini-3.5-flash-lite")
-        missing_wkeys: List[Tuple[str, Dict[str, Any]]] = []
-        batch_failed = False
+            system_instruction = (
+                f"{_build_audit_rubric_header()}\n"
+                f"Classify ALL {len(chunk)} workloads in the batch and return JSON matching "
+                '{"items": [...]}. Every item MUST preserve its exact `workload_key`.\n'
+            )
+            prompt = (
+                f"Classify all {len(chunk)} workloads in the untrusted evidence batch below.\n"
+                "<UNTRUSTED_EVIDENCE>\n"
+                f"{json.dumps(blocks, separators=(',', ':'))}\n"
+                "</UNTRUSTED_EVIDENCE>\n"
+            )
 
-        with _open_chat_span(initial_model, "gcp.gemini", chunk_keys) as chat_span:
-            try:
-                response, used_model, migrated_from = _invoke_gemini_with_retry(
-                    client,
-                    candidates,
-                    prompt,
-                    BatchGeminiClassificationSchema,
-                    f"batch[{','.join(chunk_keys[:3])}]",
-                    system_instruction=system_instruction,
-                    max_output_tokens=4096,
-                )
-                if migrated_from:
-                    effective_cfg = effective_cfg.model_copy(update={"gemini_model": used_model})
+            with state_lock:
+                cfg_snapshot = effective_cfg
+            candidates = _build_candidate_gemini_models(cfg_snapshot.gemini_model)
+            initial_model = candidates[0] if candidates else (cfg_snapshot.gemini_model or "gemini-3.5-flash-lite")
+            missing_wkeys: List[Tuple[str, Dict[str, Any]]] = []
+            batch_failed = False
 
-                parsed_obj = getattr(response, "parsed", None)
-                if isinstance(parsed_obj, BatchGeminiClassificationSchema):
-                    parsed_batch = parsed_obj
-                elif isinstance(parsed_obj, dict):
-                    parsed_batch = BatchGeminiClassificationSchema.model_validate(parsed_obj)
-                else:
-                    cleaned = _strip_json_fences(getattr(response, "text", "") or "")
-                    if not cleaned:
-                        raise ValueError("Gemini returned empty batch JSON text")
-                    parsed_batch = BatchGeminiClassificationSchema.model_validate_json(cleaned)
+            with _open_chat_span(initial_model, "gcp.gemini", chunk_keys) as chat_span:
+                try:
+                    response, used_model, migrated_from = _invoke_gemini_with_retry(
+                        client,
+                        candidates,
+                        prompt,
+                        BatchGeminiClassificationSchema,
+                        f"batch[{','.join(chunk_keys[:3])}]",
+                        system_instruction=system_instruction,
+                        max_output_tokens=4096,
+                    )
+                    if migrated_from:
+                        with state_lock:
+                            effective_cfg = effective_cfg.model_copy(update={"gemini_model": used_model})
 
-                usage = getattr(response, "usage_metadata", None)
-                prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
-                candidates_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
-                response_model = str(getattr(response, "model_version", None) or used_model)
-
-                b_tel = {
-                    "provider_name": "gcp.gemini",
-                    "request_model": used_model,
-                    "response_model": response_model,
-                    "input_tokens": prompt_tokens,
-                    "output_tokens": candidates_tokens,
-                    "fallback_reason": None,
-                    "error_type": None,
-                    "model_auto_migrated_from": migrated_from,
-                    "workload_keys": chunk_keys,
-                    "gemini_call_made": True,
-                }
-                _populate_chat_span(chat_span, b_tel)
-                batch_telemetry.append(b_tel)
-
-                returned_map = {item.workload_key: item.model_dump() for item in parsed_batch.items}
-                for wkey, ev in zip(chunk_keys, chunk):
-                    item_dict = returned_map.get(wkey)
-                    if item_dict is not None:
-                        item_dict.pop("workload_key", None)
-                        item_dict["classification_source"] = "gemini"
-                        results_by_key[wkey] = _finalize_audit_result(
-                            ev, indicators_by_key[wkey], item_dict, b_tel
-                        )
+                    parsed_obj = getattr(response, "parsed", None)
+                    if isinstance(parsed_obj, BatchGeminiClassificationSchema):
+                        parsed_batch = parsed_obj
+                    elif isinstance(parsed_obj, dict):
+                        parsed_batch = BatchGeminiClassificationSchema.model_validate(parsed_obj)
                     else:
-                        missing_wkeys.append((wkey, ev))
-            except Exception as batch_exc:
-                batch_failed = True
-                err_msg = f"{type(batch_exc).__name__}: {batch_exc}"[:300]
-                if chat_span is not None:
-                    chat_span.set_attribute("truvanai.gemini_fallback", True)
-                    chat_span.set_attribute("truvanai.fallback_reason", err_msg)
-                    chat_span.set_attribute("error.type", type(batch_exc).__name__)
-                    chat_span.set_status(Status(StatusCode.ERROR, err_msg))
-                logger.warning(
-                    "Batched Gemini classification failed for %s (%s); isolating per workload.",
-                    chunk_keys,
-                    batch_exc,
-                )
+                        cleaned = _strip_json_fences(getattr(response, "text", "") or "")
+                        if not cleaned:
+                            raise ValueError("Gemini returned empty batch JSON text")
+                        parsed_batch = BatchGeminiClassificationSchema.model_validate_json(cleaned)
 
-        if batch_failed:
-            for wkey, ev in zip(chunk_keys, chunk):
-                _run_isolated_single(wkey, ev, effective_cfg, client)
-        elif missing_wkeys:
-            for wkey, ev in missing_wkeys:
-                logger.warning("Batch response omitted '%s'; running isolated single classification.", wkey)
-                _run_isolated_single(wkey, ev, effective_cfg, client)
+                    usage = getattr(response, "usage_metadata", None)
+                    prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+                    candidates_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+                    response_model = str(getattr(response, "model_version", None) or used_model)
+
+                    b_tel = {
+                        "provider_name": "gcp.gemini",
+                        "request_model": used_model,
+                        "response_model": response_model,
+                        "input_tokens": prompt_tokens,
+                        "output_tokens": candidates_tokens,
+                        "fallback_reason": None,
+                        "error_type": None,
+                        "model_auto_migrated_from": migrated_from,
+                        "workload_keys": chunk_keys,
+                        "gemini_call_made": True,
+                    }
+                    _populate_chat_span(chat_span, b_tel)
+                    with state_lock:
+                        batch_telemetry.append(b_tel)
+
+                    returned_map = {item.workload_key: item.model_dump() for item in parsed_batch.items}
+                    for wkey, ev in zip(chunk_keys, chunk):
+                        item_dict = returned_map.get(wkey)
+                        if item_dict is not None:
+                            item_dict.pop("workload_key", None)
+                            item_dict["classification_source"] = "gemini"
+                            finalized = _finalize_audit_result(ev, indicators_by_key[wkey], item_dict, b_tel)
+                            with state_lock:
+                                results_by_key[wkey] = finalized
+                        else:
+                            missing_wkeys.append((wkey, ev))
+                except Exception as batch_exc:
+                    batch_failed = True
+                    err_msg = f"{type(batch_exc).__name__}: {batch_exc}"[:300]
+                    if chat_span is not None:
+                        chat_span.set_attribute("truvanai.gemini_fallback", True)
+                        chat_span.set_attribute("truvanai.fallback_reason", err_msg)
+                        chat_span.set_attribute("error.type", type(batch_exc).__name__)
+                        chat_span.set_status(Status(StatusCode.ERROR, err_msg))
+                    logger.warning(
+                        "Batched Gemini classification failed for %s (%s); isolating per workload.",
+                        chunk_keys,
+                        batch_exc,
+                    )
+
+            if batch_failed:
+                for wkey, ev in zip(chunk_keys, chunk):
+                    _run_isolated_single(wkey, ev, cfg_snapshot, client)
+            elif missing_wkeys:
+                for wkey, ev in missing_wkeys:
+                    logger.warning("Batch response omitted '%s'; running isolated single classification.", wkey)
+                    _run_isolated_single(wkey, ev, cfg_snapshot, client)
+        finally:
+            if tok is not None and otel_context is not None:
+                otel_context.detach(tok)
+
+    if len(chunks) <= 1:
+        for c in chunks:
+            _process_chunk(c)
+    else:
+        with ThreadPoolExecutor(max_workers=min(3, len(chunks))) as pool:
+            list(pool.map(_process_chunk, chunks))
 
     return results_by_key, batch_telemetry

@@ -138,13 +138,16 @@ data "aws_iam_policy_document" "truvanai_crawler_least_privilege" {
     resources = ["*"]
   }
 
-  # 7. AWS Lambda (read-only): inventory AI/agent Lambda functions, env hints, and tags.
+  # 7. AWS Lambda (read-only): inventory AI/agent Lambda functions, env hints, code/layers, and tags.
   statement {
     sid    = "DiscoverLambdaAIWorkloads"
     effect = "Allow"
     actions = [
       "lambda:ListFunctions",
+      "lambda:GetFunction",
       "lambda:GetFunctionConfiguration",
+      "lambda:GetLayerVersion",
+      "lambda:GetLayerVersionByArn",
       "lambda:ListTags",
     ]
     resources = ["*"]

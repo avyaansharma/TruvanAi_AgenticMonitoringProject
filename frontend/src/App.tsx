@@ -21,6 +21,7 @@ import type { TestEventPreset } from "./components/EventBridgeFeed";
 import { RegistryDrawer } from "./components/RegistryDrawer";
 import type {
   AttestationPayload,
+  DetectionQualityResponse,
   GovernanceEvent,
   HealthResponse,
   OverviewResponse,
@@ -153,6 +154,7 @@ export function App() {
   const [metrics, setMetrics] = useState<TelemetryMetricsResponse | null>(null);
   const [recs, setRecs] = useState<RecommendationsResponse | null>(null);
   const [events, setEvents] = useState<GovernanceEvent[]>([]);
+  const [detectionQuality, setDetectionQuality] = useState<DetectionQualityResponse | null>(null);
   const [traceAgentFilter, setTraceAgentFilter] = useState("");
   const [registryFilterPreset, setRegistryFilterPreset] =
     useState<RegistryFilterPreset | null>(null);
@@ -213,13 +215,14 @@ export function App() {
         return;
       }
       const traceParams = new URLSearchParams({ limit: "200" });
-      const [ov, reg, tr, met, rc, evs] = await Promise.all([
+      const [ov, reg, tr, met, rc, evs, dq] = await Promise.all([
         api.overview(signal),
         api.registry(undefined, signal),
         api.traces(traceParams, signal),
         api.telemetryMetrics(signal),
         api.recommendations(signal),
         api.recentEvents(20, signal).catch(() => [] as GovernanceEvent[]),
+        api.detectionQuality(signal).catch(() => null),
       ]);
       setOverview(ov);
       setRegistry(reg);
@@ -227,6 +230,7 @@ export function App() {
       setMetrics(met);
       setRecs(rc);
       setEvents(evs);
+      setDetectionQuality(dq);
       setAuthError(null);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -890,6 +894,7 @@ export function App() {
                 data={overview}
                 systems={registry}
                 events={events}
+                detectionQuality={detectionQuality}
                 awsRegion={awsRegion}
                 loading={loading}
                 databaseConnected={dbConnected}
