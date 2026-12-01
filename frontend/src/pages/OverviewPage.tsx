@@ -268,7 +268,7 @@ export function OverviewPage({
     {
       label: "Active Discovered Systems",
       value: String(scopeCount),
-      sub: `${activeAgentsCount} Agents • ${activeNonAgentsCount} Non-Agents (${selfDogfoodCount} self-dogfood excl.)`,
+      sub: `${activeAgentsCount} Agents • ${activeNonAgentsCount} Non-Agents (${selfDogfoodCount} self-dogfood${missingInAwsCount > 0 ? `, ${missingInAwsCount} missing in AWS` : ""} excl.)`,
       icon: Bot,
       accent: "text-[var(--color-primary)]",
       targetTab: "registry",
@@ -277,7 +277,7 @@ export function OverviewPage({
       label: "Annex A Evidence Pass Rate",
       value: annexA ? `${annexA.pass_rate_pct}%` : "—",
       sub: annexA
-        ? `${annexA.passing}/${annexA.total} controls passing • ${annexA.failing} failing`
+        ? `${annexA.passing}/${annexA.total} passing${annexA.partial > 0 ? ` • ${annexA.partial} partial` : ""} • ${annexA.failing} failing`
         : `${kpis.missing_impact_assessment_count} pending AIIA review`,
       icon: ShieldCheck,
       accent:
@@ -850,7 +850,9 @@ export function OverviewPage({
           </div>
           <div className="flex items-center gap-3 font-mono-code text-xs tabular-nums text-[var(--color-muted-foreground)]">
             <span>Tokens: {kpis.total_tokens.toLocaleString()}</span>
-            <span>Observed cost: ${kpis.total_telemetry_cost_usd.toFixed(4)}</span>
+            <span>
+              Observed cost: ${(finops?.observed_total_cost_usd ?? kpis.total_telemetry_cost_usd).toFixed(4)}
+            </span>
             <button
               type="button"
               onClick={() => onNavigateTab("observability")}

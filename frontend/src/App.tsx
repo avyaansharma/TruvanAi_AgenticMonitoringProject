@@ -189,6 +189,9 @@ export function App() {
 
   const navigateTab = useCallback((next: TabId) => {
     setRegistryFilterPreset(null);
+    if (next !== "observability") {
+      setTraceAgentFilter("");
+    }
     setTab(next);
     if (window.location.hash !== `#${next}`) {
       window.history.replaceState(null, "", `#${next}`);
@@ -267,7 +270,9 @@ export function App() {
 
   const refreshTargets = useCallback(
     async (
-      targets: Array<"health" | "overview" | "registry" | "traces" | "metrics" | "recommendations" | "events">
+      targets: Array<
+        "health" | "overview" | "registry" | "traces" | "metrics" | "recommendations" | "events" | "detectionQuality"
+      >
     ) => {
       const traceParams = new URLSearchParams({ limit: "200" });
       const tasks: Promise<void>[] = [];
@@ -295,6 +300,14 @@ export function App() {
             .recentEvents(20)
             .catch(() => [] as GovernanceEvent[])
             .then((evs) => setEvents(evs))
+        );
+      }
+      if (targets.includes("detectionQuality")) {
+        tasks.push(
+          api
+            .detectionQuality()
+            .catch(() => null)
+            .then((dq) => setDetectionQuality(dq))
         );
       }
       await Promise.all(tasks);
@@ -359,15 +372,15 @@ export function App() {
           kind: "success",
           message: `${label} completed${durSec} — ${String(res.discovered_count ?? 0)} systems${efficiencyPart}.`,
         });
-        const targets: Array<"overview" | "registry" | "recommendations" | "traces" | "metrics"> = [
+        await refreshTargets([
           "overview",
           "registry",
           "recommendations",
-        ];
-        if (tab === "observability") {
-          targets.push("traces", "metrics");
-        }
-        await refreshTargets(targets);
+          "traces",
+          "metrics",
+          "events",
+          "detectionQuality",
+        ]);
       } else {
         const res = await api.runObserve(false, {
           signal: controller.signal,
@@ -391,7 +404,7 @@ export function App() {
           kind: "success",
           message: `Observability sync ingested ${String(res.spans_ingested)} OTel spans (${String(res.anomalies_detected)} anomalies flagged).`,
         });
-        await refreshTargets(["overview", "recommendations", "traces", "metrics", "events"]);
+        await refreshTargets(["overview", "registry", "recommendations", "traces", "metrics", "events"]);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -432,7 +445,7 @@ export function App() {
         kind: "success",
         message: `EventBridge ${eventName} processed for ${resourceKey || "AWS resource"} (${actionTaken}) — ISO 42001 registry & OTel trace updated live.`,
       });
-      await refreshTargets(["overview", "registry", "events"]);
+      await refreshTargets(["overview", "registry", "recommendations", "traces", "metrics", "events"]);
     } catch (err) {
       if (handleApiAuthError(err)) {
         return;
@@ -454,7 +467,7 @@ export function App() {
           kind: "success",
           message: `Human attestation saved for ${updated.name}: risk tier confirmed as '${updated.risk_tier_confirmed || updated.risk_tier}'.`,
         });
-        await refreshTargets(["overview", "registry", "events"]);
+        await refreshTargets(["overview", "registry", "recommendations", "traces", "metrics", "events"]);
       } catch (err) {
         handleApiAuthError(err);
         const msg = err instanceof Error ? err.message : "Failed to save attestation";
@@ -475,11 +488,17 @@ export function App() {
 
   const handleNavigateRegistryWithFilter = useCallback(
     (preset: Omit<RegistryFilterPreset, "token">) => {
+      const nextSource = preset.discoverySource ?? "all";
+      const nextLifecycle =
+        preset.lifecycle ?? (nextSource === "self_dogfood" ? "all" : "active");
       setRegistryFilterPreset({
         drift: preset.drift ?? "all",
-        lifecycle: preset.lifecycle ?? "all",
-        discoverySource: preset.discoverySource ?? "all",
+        lifecycle: nextLifecycle,
+        discoverySource: nextSource,
         provenance: preset.provenance ?? "all",
+        excludeSelfDogfood:
+          preset.excludeSelfDogfood ??
+          (nextSource !== "self_dogfood" && nextLifecycle !== "missing_in_aws"),
         token: Date.now(),
       });
       setTab("registry");
@@ -494,12 +513,21 @@ export function App() {
   const awsRegion = health?.aws_region || "ap-southeast-2";
   const anomalyCount = overview?.kpis.total_anomalies ?? 0;
   const optimizableCount = recs?.optimizable_systems ?? 0;
-  const geminiVerifiedCount = registry.filter((r) => r.classification_source === "gemini").length;
+  const activeRegistry = useMemo(
+    () =>
+      registry.filter(
+        (r) => r.lifecycle_status !== "missing_in_aws" && r.discovery_source !== "self_dogfood"
+      ),
+    [registry]
+  );
+  const geminiVerifiedCount = activeRegistry.filter(
+    (r) => r.classification_source === "gemini"
+  ).length;
   const geminiStatus = !health?.gemini_configured
     ? { label: "FALLBACK", tone: "text-amber-600 dark:text-amber-400" }
-    : registry.length > 0 && geminiVerifiedCount === 0
+    : activeRegistry.length > 0 && geminiVerifiedCount === 0
       ? { label: "FALLBACK", tone: "text-amber-600 dark:text-amber-400" }
-      : registry.length > 0 && geminiVerifiedCount < registry.length
+      : activeRegistry.length > 0 && geminiVerifiedCount < activeRegistry.length
         ? { label: "PARTIAL", tone: "text-amber-600 dark:text-amber-400" }
         : { label: "ACTIVE", tone: "text-emerald-600 dark:text-emerald-400" };
 
@@ -515,7 +543,7 @@ export function App() {
         id: "registry",
         label: "AI Registry (ISO 42001)",
         icon: ShieldCheck,
-        badge: registry.length > 0 ? String(registry.length) : undefined,
+        badge: activeRegistry.length > 0 ? String(activeRegistry.length) : undefined,
         badgeTone: "neutral",
       },
       {

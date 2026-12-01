@@ -513,9 +513,12 @@ def _compute_finops_and_pricing_coverage(
         wkey = str(getattr(r, "workload_key", "") or "")
         sid = str(getattr(r, "system_id", "") or "")
         is_self = (sid in self_dogfood_ids) or (wkey in self_dogfood_wkeys) or (wkey in _SELF_DOGFOOD_WKEYS)
+        active_ids = {s.system_id for s in active_discovered}
+        active_wkeys = {s.workload_key for s in active_discovered if s.workload_key}
+        is_active = (sid in active_ids) or (wkey in active_wkeys) or (not active_discovered)
         if is_self:
             self_dogfood_cost += t_cost
-        else:
+        elif is_active:
             observed_discovered_cost += t_cost
             observed_discovered_traces += 1
 

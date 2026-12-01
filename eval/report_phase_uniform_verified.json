@@ -1,0 +1,142 @@
+{
+  "phase": "phase_uniform_verified",
+  "expected_positives": 38,
+  "expected_negatives": 14,
+  "expected_ambiguous": 3,
+  "registry_discovered_non_platform": 42,
+  "excluded_missing_in_aws_rows": 4,
+  "generated_at": "2026-12-01T17:31:38.063363+00:00",
+  "overall": {
+    "tp": 36,
+    "fp": 0,
+    "fn": 2,
+    "precision": 1.0,
+    "recall": 0.9474,
+    "f1": 0.973,
+    "tn": 14
+  },
+  "per_tier": {
+    "tier_0": {
+      "tp": 12,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    "tier_1": {
+      "tp": 12,
+      "fp": 0,
+      "fn": 2,
+      "precision": 1.0,
+      "recall": 0.8571,
+      "f1": 0.9231
+    },
+    "tier_2": {
+      "tp": 9,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    "tier_3": {
+      "tp": 3,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    }
+  },
+  "agentic_accuracy": {
+    "correct": 36,
+    "total": 36,
+    "accuracy": 1.0,
+    "mismatches": []
+  },
+  "risk_tier_accuracy": {
+    "correct": 14,
+    "total": 14,
+    "accuracy": 1.0,
+    "mismatches": []
+  },
+  "false_positives": [],
+  "false_negatives": [
+    {
+      "name": "truvanai-demo-billing-helper-role",
+      "resource_type": "iam_role",
+      "tier": 1,
+      "expected_channels": [
+        "iam"
+      ],
+      "note": "IAM role with AllowBedrockInvoke inline policy"
+    },
+    {
+      "name": "truvanai-demo-sfn-bedrock-role",
+      "resource_type": "iam_role",
+      "tier": 1,
+      "expected_channels": [
+        "iam"
+      ],
+      "note": "Dedicated Step Functions role with bedrock:InvokeModel"
+    }
+  ],
+  "ambiguous": [
+    {
+      "name": "billing-csv-helper",
+      "resource_type": "lambda",
+      "detected": true,
+      "matched_workload_key": "live-lambda-billing-csv-helper",
+      "note": "Mundane name & no AI env vars/code, but attached to billing-helper-role with Bedrock permissions"
+    },
+    {
+      "name": "Hostile-Case-Dup",
+      "resource_type": "lambda",
+      "detected": true,
+      "matched_workload_key": "hostile-case-dup",
+      "note": "Case-duplicate manifest of hostile-case-dup"
+    },
+    {
+      "name": "ghost-nonexistent-lambda",
+      "resource_type": "lambda",
+      "detected": true,
+      "matched_workload_key": "ghost-nonexistent-lambda",
+      "note": "Ghost manifest pointing to non-existent Lambda ARN"
+    }
+  ],
+  "unmatched_registry_rows": [
+    {
+      "workload_key": "live-ecs-truvanai-production-api",
+      "name": "truvanai-production-api",
+      "aws_service": "ecs",
+      "arns": [
+        "arn:aws:ecs:ap-southeast-2:872792314127:task-definition/truvanai-production-api:1"
+      ]
+    },
+    {
+      "workload_key": "shadow-bedrock-caller-i-0shadow1234567890",
+      "name": "BedrockCaller:i-0shadow1234567890",
+      "aws_service": "bedrock-runtime",
+      "arns": [
+        "arn:aws:sts::872792314127:assumed-role/truvanai-demo-ds-notebook-role/i-0shadow1234567890"
+      ]
+    },
+    {
+      "workload_key": "shadow-bedrock-caller-lambda-exec-01",
+      "name": "BedrockCaller:lambda-exec-01",
+      "aws_service": "bedrock-runtime",
+      "arns": [
+        "arn:aws:sts::872792314127:assumed-role/truvanai-demo-billing-helper-role/lambda-exec-01"
+      ]
+    },
+    {
+      "workload_key": "shadow-bedrock-caller-notebook-sess-02",
+      "name": "BedrockCaller:notebook-sess-02",
+      "aws_service": "bedrock-runtime",
+      "arns": [
+        "arn:aws:sts::872792314127:assumed-role/truvanai-demo-ds-notebook-role/notebook-sess-02"
+      ]
+    }
+  ]
+}

@@ -319,7 +319,7 @@ def test_spec03_overview_avoids_duplicate_telemetry_scan(db_session_factory, tes
         event.remove(engine, "before_cursor_execute", _capture)
 
     assert ov.status_code == 200
-    assert ov.json()["kpis"]["total_systems"] == 14
+    assert ov.json()["kpis"]["total_systems"] == 12
     full_telemetry_scans = [
         q for q in executed_sql if "FROM agent_telemetry" in q and "LIMIT" not in q.upper()
     ]

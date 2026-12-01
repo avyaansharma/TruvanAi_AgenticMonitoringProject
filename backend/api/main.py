@@ -438,9 +438,6 @@ def create_app(
         trace_rollup_rows = _query_trace_rollups(db, window_days=cfg.truvanai_telemetry_window_days)
         recent_events_count = db.query(AWSGovernanceEvent).count()
 
-        total_systems = len(systems)
-        agents_count = sum(1 for s in systems if s.is_agent)
-        non_agents_count = total_systems - agents_count
         self_dogfood_count = sum(1 for s in systems if s.discovery_source == "self_dogfood")
         missing_in_aws_count = sum(1 for s in systems if s.lifecycle_status == "missing_in_aws")
         active_discovered = [
@@ -448,22 +445,25 @@ def create_app(
             for s in systems
             if s.discovery_source != "self_dogfood" and s.lifecycle_status != "missing_in_aws"
         ]
+        total_systems = len(active_discovered)
+        agents_count = sum(1 for s in active_discovered if s.is_agent)
+        non_agents_count = total_systems - agents_count
         self_dogfood_ids = {s.system_id for s in systems if s.discovery_source == "self_dogfood"}
         self_dogfood_wkeys = {
             s.workload_key for s in systems if s.discovery_source == "self_dogfood" and s.workload_key
         }
 
         avg_compliance = (
-            round(sum(s.compliance_score for s in systems) / total_systems, 1)
+            round(sum(s.compliance_score for s in active_discovered) / total_systems, 1)
             if total_systems
             else 0.0
         )
         high_risk_count = sum(
-            1 for s in systems if (s.risk_tier_confirmed or s.risk_tier) in ("high", "prohibited")
+            1 for s in active_discovered if (s.risk_tier_confirmed or s.risk_tier) in ("high", "prohibited")
         )
-        missing_ia_count = sum(1 for s in systems if s.impact_assessment_status != "approved")
+        missing_ia_count = sum(1 for s in active_discovered if s.impact_assessment_status != "approved")
         avg_savings_pct = (
-            round(sum(s.estimated_cost_savings_pct for s in systems) / total_systems, 1)
+            round(sum(s.estimated_cost_savings_pct for s in active_discovered) / total_systems, 1)
             if total_systems
             else 0.0
         )
@@ -475,7 +475,7 @@ def create_app(
         ssm_synced_count = 0
         cloudwatch_active_count = 0
         bu_map: Dict[str, Dict[str, Any]] = {}
-        for s in systems:
+        for s in active_discovered:
             risk_counts[s.risk_tier_confirmed or s.risk_tier] += 1
             eu_counts[s.eu_ai_act_confirmed or s.eu_ai_act_category or "limited_risk"] += 1
             service_counts[s.aws_service or "unknown"] += 1

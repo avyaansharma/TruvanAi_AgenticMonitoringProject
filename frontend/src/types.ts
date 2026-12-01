@@ -198,6 +198,7 @@ export interface RegistryFilterPreset {
   lifecycle?: "all" | "active" | "missing_in_aws";
   discoverySource?: string;
   provenance?: "all" | "s3" | "ssm" | "cloudwatch";
+  excludeSelfDogfood?: boolean;
   token: number;
 }
 

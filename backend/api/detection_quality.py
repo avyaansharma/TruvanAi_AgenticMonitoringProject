@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -21,7 +22,8 @@ _MAX_LIST_ITEMS = 100
 def _num(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
 
 
 def _prf_block(raw: Any) -> Dict[str, Any]:

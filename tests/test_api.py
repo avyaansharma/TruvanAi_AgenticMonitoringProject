@@ -32,8 +32,8 @@ def test_api_endpoints_end_to_end(db_session_factory, test_settings):
     assert overview.status_code == 200
     ov_json = overview.json()
     kpis = ov_json["kpis"]
-    assert kpis["total_systems"] == 14
-    assert kpis["agents_count"] == 9
+    assert kpis["total_systems"] == 12
+    assert kpis["agents_count"] == 7
     assert kpis["non_agents_count"] == 5
     assert kpis["self_dogfood_count"] == 2
     assert kpis["missing_in_aws_count"] == 0

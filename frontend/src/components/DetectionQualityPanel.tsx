@@ -71,7 +71,11 @@ export function DetectionQualityPanel({ report }: DetectionQualityPanelProps) {
         {header}
         <span className="font-mono-code text-[11px] text-[var(--color-muted-foreground)]">
           {report.phase ? `${report.phase} • ` : ""}
-          {report.generated_at ? new Date(report.generated_at).toLocaleString() : "time unknown"}
+          {(() => {
+            if (!report.generated_at) return "time unknown";
+            const d = new Date(report.generated_at);
+            return Number.isNaN(d.getTime()) ? "time unknown" : d.toLocaleString();
+          })()}
         </span>
       </div>
       <p className="mt-0.5 text-xs text-[var(--color-muted-foreground)]">

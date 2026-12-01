@@ -60,7 +60,8 @@ export function RegistryPage({
   const [euActFilter, setEuActFilter] = useState<string>("all");
   const [driftFilter, setDriftFilter] = useState<"all" | "drifted" | "in_sync">("all");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
-  const [lifecycleFilter, setLifecycleFilter] = useState<"all" | "active" | "missing_in_aws">("all");
+  const [lifecycleFilter, setLifecycleFilter] = useState<"all" | "active" | "missing_in_aws">("active");
+  const [excludeSelfDogfood, setExcludeSelfDogfood] = useState<boolean>(true);
   const [provenanceFilter, setProvenanceFilter] = useState<"all" | "s3" | "ssm" | "cloudwatch">("all");
   const [buFilter, setBuFilter] = useState<string>("all");
   const [serviceFilter, setServiceFilter] = useState<string>("all");
@@ -79,8 +80,15 @@ export function RegistryPage({
     setServiceFilter("all");
     setAiiaFilter("all");
     setDriftFilter(filterPreset.drift ?? "all");
-    setLifecycleFilter(filterPreset.lifecycle ?? "all");
-    setSourceFilter(filterPreset.discoverySource ?? "all");
+    const nextSource = filterPreset.discoverySource ?? "all";
+    const nextLifecycle =
+      filterPreset.lifecycle ?? (nextSource === "self_dogfood" ? "all" : "active");
+    setLifecycleFilter(nextLifecycle);
+    setSourceFilter(nextSource);
+    setExcludeSelfDogfood(
+      filterPreset.excludeSelfDogfood ??
+        (nextSource !== "self_dogfood" && nextLifecycle !== "missing_in_aws")
+    );
     setProvenanceFilter(filterPreset.provenance ?? "all");
   }, [filterPreset]);
 
@@ -123,11 +131,21 @@ export function RegistryPage({
     [systems]
   );
 
-  const missingCount = useMemo(
+  const activeCount = useMemo(
     () =>
       systems.filter(
-        (s) => s.lifecycle_status === "missing_in_aws" || Boolean(s.missing_since)
+        (s) => s.lifecycle_status !== "missing_in_aws" && s.discovery_source !== "self_dogfood"
       ).length,
+    [systems]
+  );
+
+  const selfDogfoodCount = useMemo(
+    () => systems.filter((s) => s.discovery_source === "self_dogfood").length,
+    [systems]
+  );
+
+  const missingCount = useMemo(
+    () => systems.filter((s) => s.lifecycle_status === "missing_in_aws").length,
     [systems]
   );
 
@@ -138,7 +156,8 @@ export function RegistryPage({
     euActFilter !== "all" ||
     driftFilter !== "all" ||
     sourceFilter !== "all" ||
-    lifecycleFilter !== "all" ||
+    lifecycleFilter !== "active" ||
+    !excludeSelfDogfood ||
     provenanceFilter !== "all" ||
     buFilter !== "all" ||
     serviceFilter !== "all" ||
@@ -151,7 +170,8 @@ export function RegistryPage({
     setEuActFilter("all");
     setDriftFilter("all");
     setSourceFilter("all");
-    setLifecycleFilter("all");
+    setLifecycleFilter("active");
+    setExcludeSelfDogfood(true);
     setProvenanceFilter("all");
     setBuFilter("all");
     setServiceFilter("all");
@@ -170,7 +190,8 @@ export function RegistryPage({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = systems.filter((s) => {
-      const isMissing = s.lifecycle_status === "missing_in_aws" || Boolean(s.missing_since);
+      const isMissing = s.lifecycle_status === "missing_in_aws";
+      if (excludeSelfDogfood && s.discovery_source === "self_dogfood") return false;
       if (agentFilter === "agent" && !s.is_agent) return false;
       if (agentFilter === "non_agent" && s.is_agent) return false;
       if (riskFilter !== "all" && s.risk_tier !== riskFilter) return false;
@@ -185,7 +206,12 @@ export function RegistryPage({
       if (provenanceFilter === "cloudwatch" && !s.cloudwatch_log_group) return false;
       if (buFilter !== "all" && s.business_unit !== buFilter) return false;
       if (serviceFilter !== "all" && s.aws_service !== serviceFilter) return false;
-      if (aiiaFilter !== "all" && s.impact_assessment_status !== aiiaFilter) return false;
+      if (
+        aiiaFilter !== "all" &&
+        (s.impact_assessment_status || "not_started").toLowerCase() !== aiiaFilter.toLowerCase()
+      ) {
+        return false;
+      }
       if (q) {
         const hay = `${s.name} ${s.workload_key} ${s.business_unit} ${s.current_model} ${s.ai_type} ${s.aws_service} ${s.owner_email} ${s.eu_ai_act_category || ""} ${s.data_classification || ""} ${s.discovery_source || ""} ${s.drift_details || ""} ${s.evidence_hash || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -213,6 +239,7 @@ export function RegistryPage({
     driftFilter,
     sourceFilter,
     lifecycleFilter,
+    excludeSelfDogfood,
     provenanceFilter,
     buFilter,
     serviceFilter,
@@ -353,8 +380,77 @@ export function RegistryPage({
   const ariaSortFor = (key: SortKey): "ascending" | "descending" | "none" =>
     sortKey === key ? (sortDir === "asc" ? "ascending" : "descending") : "none";
 
+  const isActiveScope = lifecycleFilter === "active" && excludeSelfDogfood && sourceFilter === "all";
+  const isMissingScope = lifecycleFilter === "missing_in_aws";
+  const isSelfDogfoodScope = sourceFilter === "self_dogfood" && !excludeSelfDogfood;
+  const isAllScope = lifecycleFilter === "all" && !excludeSelfDogfood && sourceFilter === "all";
+
   return (
     <div className="space-y-4">
+      {/* Scope Switcher: Uniform Active Discovered vs Dedicated Missing-in-AWS & Self-Dogfood Sections */}
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <button
+          type="button"
+          onClick={() => {
+            setLifecycleFilter("active");
+            setExcludeSelfDogfood(true);
+            setSourceFilter("all");
+          }}
+          className={`cursor-pointer rounded-lg border px-3 py-1.5 font-semibold transition-colors ${
+            isActiveScope
+              ? "border-[var(--color-primary)] bg-[var(--color-primary)] text-white"
+              : "border-[var(--color-border)] bg-[var(--color-card)] text-[var(--color-heading)] hover:bg-[var(--color-muted)]"
+          }`}
+        >
+          Active Discovered ({activeCount})
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setLifecycleFilter("missing_in_aws");
+            setExcludeSelfDogfood(false);
+            setSourceFilter("all");
+          }}
+          className={`cursor-pointer rounded-lg border px-3 py-1.5 font-semibold transition-colors ${
+            isMissingScope
+              ? "border-amber-500 bg-amber-500 text-white"
+              : "border-[var(--color-border)] bg-[var(--color-card)] text-[var(--color-heading)] hover:bg-[var(--color-muted)]"
+          }`}
+        >
+          Missing in AWS ({missingCount})
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setLifecycleFilter("all");
+            setExcludeSelfDogfood(false);
+            setSourceFilter("self_dogfood");
+          }}
+          className={`cursor-pointer rounded-lg border px-3 py-1.5 font-semibold transition-colors ${
+            isSelfDogfoodScope
+              ? "border-[var(--color-primary)] bg-[var(--color-primary)] text-white"
+              : "border-[var(--color-border)] bg-[var(--color-card)] text-[var(--color-heading)] hover:bg-[var(--color-muted)]"
+          }`}
+        >
+          Self-Dogfood ({selfDogfoodCount})
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setLifecycleFilter("all");
+            setExcludeSelfDogfood(false);
+            setSourceFilter("all");
+          }}
+          className={`cursor-pointer rounded-lg border px-3 py-1.5 font-semibold transition-colors ${
+            isAllScope
+              ? "border-[var(--color-primary)] bg-[var(--color-primary)] text-white"
+              : "border-[var(--color-border)] bg-[var(--color-card)] text-[var(--color-heading)] hover:bg-[var(--color-muted)]"
+          }`}
+        >
+          All Records ({systems.length})
+        </button>
+      </div>
+
       {/* Multi-Facet Filter Bar */}
       <div className="space-y-3 rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] p-3.5 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -375,7 +471,7 @@ export function RegistryPage({
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="font-mono-code tabular-nums text-[var(--color-muted-foreground)]">
-              {filtered.length} / {systems.length} systems
+              {filtered.length} / {isActiveScope ? activeCount : systems.length} systems
             </span>
             {hasActiveFilters && (
               <button
@@ -406,7 +502,7 @@ export function RegistryPage({
             aria-label="Filter by Agentic Type"
             className="cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-background)] px-2.5 py-1.5 font-medium"
           >
-            <option value="all">All Workloads ({systems.length})</option>
+            <option value="all">All Workloads ({isActiveScope ? activeCount : systems.length})</option>
             <option value="agent">Agents Only</option>
             <option value="non_agent">Non-Agents Only</option>
           </select>

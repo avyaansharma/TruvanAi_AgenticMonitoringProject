@@ -278,6 +278,7 @@ def run_crawler_agent(
                                     if len(segs) >= 4:
                                         wkey = segs[3]
                                 if wkey:
+                                    wkey = str(wkey).strip().lower()
                                     slot = ssm_by_wkey.setdefault(wkey, {})
                                     if param.get("Version") is not None:
                                         slot.setdefault("ssm_versions", {})[pname] = param.get("Version")
@@ -324,7 +325,7 @@ def run_crawler_agent(
                     for page in paginator.paginate(logGroupNamePrefix="/truvanai/ai/"):
                         for lg in page.get("logGroups", []):
                             lg_name = str(lg.get("logGroupName", ""))
-                            wkey = lg_name.removeprefix("/truvanai/ai/").strip("/")
+                            wkey = lg_name.removeprefix("/truvanai/ai/").strip("/").lower()
                             if wkey:
                                 groups[wkey] = lg_name
                     cw_ok = True
@@ -699,10 +700,13 @@ def run_crawler_agent(
                     existing.s3_artifact_uris = sorted(ev.get("s3_uris", []))
                     if ssm_arn:
                         existing.ssm_parameter_arn = ssm_arn
-                    if cw_group:
+                    if cw_scan_ok:
                         existing.cloudwatch_log_group = cw_group
-                    if last_cw_at is not None:
                         existing.last_cloudwatch_event_at = last_cw_at
+                    elif cw_group:
+                        existing.cloudwatch_log_group = cw_group
+                        if last_cw_at is not None:
+                            existing.last_cloudwatch_event_at = last_cw_at
                     if existing.lifecycle_status == "missing_in_aws":
                         existing.lifecycle_status = "prod"
 
@@ -874,10 +878,14 @@ def run_crawler_agent(
 
             for wkey, row in existing_map.items():
                 if row.aws_region == region and wkey not in seen_keys and _collector_succeeded_for(row):
+                    was_missing = row.lifecycle_status == "missing_in_aws"
                     row.lifecycle_status = "missing_in_aws"
+                    row.config_drift_detected = False
+                    row.drift_details = ""
                     if row.missing_since is None:
                         row.missing_since = now_dt
-                    missing_reconciled_count += 1
+                    if not was_missing:
+                        missing_reconciled_count += 1
 
             with tracer.start_as_current_span(
                 "execute_tool postgres_registry_upsert",

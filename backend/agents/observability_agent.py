@@ -721,7 +721,14 @@ def run_observability_agent(
                         first_tid = raw_spans[0].get("trace_id") if raw_spans else None
                         fallback_trace_id = str(first_tid or uuid.uuid4().hex)
                     elif isinstance(doc, dict):
-                        raw_spans = doc.get("spans", [])
+                        spans_field = doc.get("spans")
+                        if spans_field is None:
+                            raw_spans = []
+                        elif isinstance(spans_field, list):
+                            raw_spans = [s for s in spans_field if isinstance(s, dict)]
+                        else:
+                            skipped_malformed_spans += 1
+                            continue
                         fallback_trace_id = str(doc.get("trace_id") or uuid.uuid4().hex)
                     else:
                         skipped_malformed_spans += 1
@@ -820,15 +827,21 @@ def run_observability_agent(
                             in_tok = int(sp.get("input_tokens", 0) or 0)
                             out_tok = int(sp.get("output_tokens", 0) or 0)
                             duration_ms = float(sp.get("duration_ms", 0.0) or 0.0)
+                            if not math.isfinite(duration_ms):
+                                raise ValueError("Non-finite duration_ms")
                             pricing_res = estimate_cost_detailed(resp_model or req_model, in_tok, out_tok)
                             cost = pricing_res.cost_usd
 
                             ttft_ms = float(sp.get("ttft_ms", 0.0) or 0.0)
+                            if not math.isfinite(ttft_ms):
+                                raise ValueError("Non-finite ttft_ms")
                             ttft_estimated = False
                             if ttft_ms <= 0.0 and out_tok > 0 and duration_ms > 0.0:
                                 ttft_ms = round(min(duration_ms * 0.25, 800.0), 2)
                                 ttft_estimated = True
                             tps = float(sp.get("tokens_per_second", 0.0) or 0.0)
+                            if not math.isfinite(tps):
+                                raise ValueError("Non-finite tokens_per_second")
                             if tps <= 0.0 and out_tok > 0 and duration_ms > 0.0:
                                 tps = round(out_tok / (duration_ms / 1000.0), 2)
 
@@ -928,7 +941,19 @@ def run_observability_agent(
                         spans_ingested += 1
                         if anomaly_flag != "none":
                             anomalies_detected += 1
-                        total_cost_usd += cost
+
+                # Deduplicate trace cost (if a trace has both root rollup and child LLM span costs, sum children only)
+                costs_by_trace: Dict[str, Tuple[float, float]] = {}
+                for row in telemetry_rows:
+                    tid = str(row.get("trace_id") or "")
+                    c = float(row.get("estimated_cost_usd") or 0.0)
+                    r_cost, ch_cost = costs_by_trace.get(tid, (0.0, 0.0))
+                    if row.get("parent_span_id") is None:
+                        r_cost += c
+                    else:
+                        ch_cost += c
+                    costs_by_trace[tid] = (r_cost, ch_cost)
+                total_cost_usd = sum(ch if ch > 0.0 else rt for rt, ch in costs_by_trace.values())
 
             with tracer.start_as_current_span(
                 "execute_tool postgres_telemetry_upsert",
