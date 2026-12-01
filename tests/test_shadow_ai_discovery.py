@@ -295,103 +295,112 @@ class _ShadowSession:
 
 
 def test_crawler_discovers_all_convention_free_shadow_ai_signals(db_session_factory, test_settings):
-    tracer, _ = create_tracer("truvanai-shadow-test", db_session_factory)
-    res = run_crawler_agent(
-        db_session_factory,
-        settings=test_settings,
-        tracer=tracer,
-        boto_session=_ShadowSession(_FakeCloudTrailWithEvents()),
-    )
+    tracer, provider = create_tracer("truvanai-shadow-test", db_session_factory)
+    try:
+        res = run_crawler_agent(
+            db_session_factory,
+            settings=test_settings,
+            tracer=tracer,
+            boto_session=_ShadowSession(_FakeCloudTrailWithEvents()),
+        )
 
-    probes = res["live_probes"]
-    assert probes["iam_ai_roles"] == 2
-    assert probes["lambda_ai_detected"] == 2
-    assert probes["ecs_ai_tasks"] == 1
-    assert probes["stepfunctions_ai"] == 1
-    assert probes["apigateway_ai"] == 1
-    assert probes["bedrock_invocation_callers"] == 1
-    assert probes["network_llm_egress"] == 2
-    assert probes["cloudwatch_wild_logs"] == 1
-    assert probes["cloudtrail_invocations"] == 1
+        probes = res["live_probes"]
+        assert probes["iam_ai_roles"] == 2
+        assert probes["lambda_ai_detected"] == 2
+        assert probes["ecs_ai_tasks"] == 1
+        assert probes["stepfunctions_ai"] == 1
+        assert probes["apigateway_ai"] == 1
+        assert probes["bedrock_invocation_callers"] == 1
+        assert probes["network_llm_egress"] == 2
+        assert probes["cloudwatch_wild_logs"] == 1
+        assert probes["cloudtrail_invocations"] == 1
 
-    with db_session_factory() as db:
-        rows = {r.workload_key: r for r in db.query(AIRegistry).all()}
+        with db_session_factory() as db:
+            rows = {r.workload_key: r for r in db.query(AIRegistry).all()}
 
-    # Mundane Lambda caught via IAM role correlation (zero AI env vars)
-    assert "live-lambda-billing-csv-helper" in rows
-    assert rows["live-lambda-billing-csv-helper"].iam_permission_scope == "read_write"
+        # Mundane Lambda caught via IAM role correlation (zero AI env vars)
+        assert "live-lambda-billing-csv-helper" in rows
+        assert rows["live-lambda-billing-csv-helper"].iam_permission_scope == "read_write"
 
-    # Claimed role is not duplicated; standalone role IS registered
-    assert "shadow-iam-truvanai-demo-billing-helper-role" not in rows
-    assert "shadow-iam-truvanai-demo-ds-notebook-role" in rows
+        # Claimed role is not duplicated; standalone role IS registered
+        assert "shadow-iam-truvanai-demo-billing-helper-role" not in rows
+        assert "shadow-iam-truvanai-demo-ds-notebook-role" in rows
 
-    # ECS task def caught without storing secret env value
-    ecs_row = rows["live-ecs-support-triage-worker"]
-    assert ecs_row.discovery_source == "ecs_task_def"
-    assert "should-never-appear-in-db" not in (ecs_row.description or "")
+        # ECS task def caught without storing secret env value
+        ecs_row = rows["live-ecs-support-triage-worker"]
+        assert ecs_row.discovery_source == "ecs_task_def"
+        assert "should-never-appear-in-db" not in (ecs_row.description or "")
 
-    # Step Functions, API Gateway, Bedrock Invocation Log, DNS Egress, Wild CW, CloudTrail
-    assert rows["live-sfn-contract-clause-extractor"].discovery_source == "step_functions"
-    assert rows["live-apigw-shadow-chat-gateway"].discovery_source == "api_gateway"
-    assert rows["shadow-bedrock-caller-dev-laptop-shadow"].discovery_source == "bedrock_invocation_log"
-    assert rows["shadow-egress-api-openai-com"].discovery_source == "network_llm_egress"
-    assert rows["shadow-egress-api-anthropic-com"].discovery_source == "network_llm_egress"
-    assert rows["shadow-cw-app-shadow-rag-assistant"].discovery_source == "cloudwatch_wild_log"
-    assert rows["shadow-ct-laptop-bob"].discovery_source == "cloudtrail_invoke"
+        # Step Functions, API Gateway, Bedrock Invocation Log, DNS Egress, Wild CW, CloudTrail
+        assert rows["live-sfn-contract-clause-extractor"].discovery_source == "step_functions"
+        assert rows["live-apigw-shadow-chat-gateway"].discovery_source == "api_gateway"
+        assert rows["shadow-bedrock-caller-dev-laptop-shadow"].discovery_source == "bedrock_invocation_log"
+        assert rows["shadow-egress-api-openai-com"].discovery_source == "network_llm_egress"
+        assert rows["shadow-egress-api-anthropic-com"].discovery_source == "network_llm_egress"
+        assert rows["shadow-cw-app-shadow-rag-assistant"].discovery_source == "cloudwatch_wild_log"
+        assert rows["shadow-ct-laptop-bob"].discovery_source == "cloudtrail_invoke"
+    finally:
+        provider.shutdown()
 
 
 def test_crawler_degrades_gracefully_when_cloudtrail_access_denied(db_session_factory, test_settings):
-    tracer, _ = create_tracer("truvanai-shadow-ct-denied", db_session_factory)
-    res = run_crawler_agent(
-        db_session_factory,
-        settings=test_settings,
-        tracer=tracer,
-        boto_session=_ShadowSession(_FakeCloudTrailAccessDenied()),
-    )
-    assert res["live_probes"]["cloudtrail_invocations"] == 0
-    assert any("Live cloudtrail probe skipped: AccessDeniedException" in w for w in res["warnings"])
+    tracer, provider = create_tracer("truvanai-shadow-ct-denied", db_session_factory)
+    try:
+        res = run_crawler_agent(
+            db_session_factory,
+            settings=test_settings,
+            tracer=tracer,
+            boto_session=_ShadowSession(_FakeCloudTrailAccessDenied()),
+        )
+        assert res["live_probes"]["cloudtrail_invocations"] == 0
+        assert any("Live cloudtrail probe skipped: AccessDeniedException" in w for w in res["warnings"])
+    finally:
+        provider.shutdown()
 
 
 def test_eventbridge_handles_invoke_model_sfn_and_ecs(db_session_factory, test_settings):
-    tracer, _ = create_tracer("truvanai-eb-shadow", db_session_factory)
-    events = [
-        {
-            "id": "eb-invoke-001",
-            "source": "aws.bedrock",
-            "region": "ap-southeast-2",
-            "account": "872792314127",
-            "detail": {
-                "eventName": "InvokeModel",
-                "eventSource": "bedrock.amazonaws.com",
-                "userIdentity": {"arn": "arn:aws:iam::872792314127:user/laptop-dev"},
-                "requestParameters": {"modelId": "anthropic.claude-3-5-sonnet"},
+    tracer, provider = create_tracer("truvanai-eb-shadow", db_session_factory)
+    try:
+        events = [
+            {
+                "id": "eb-invoke-001",
+                "source": "aws.bedrock",
+                "region": "ap-southeast-2",
+                "account": "872792314127",
+                "detail": {
+                    "eventName": "InvokeModel",
+                    "eventSource": "bedrock.amazonaws.com",
+                    "userIdentity": {"arn": "arn:aws:iam::872792314127:user/laptop-dev"},
+                    "requestParameters": {"modelId": "anthropic.claude-3-5-sonnet"},
+                },
             },
-        },
-        {
-            "id": "eb-sfn-001",
-            "source": "aws.states",
-            "region": "ap-southeast-2",
-            "account": "872792314127",
-            "detail": {
-                "eventName": "CreateStateMachine",
-                "eventSource": "states.amazonaws.com",
-                "requestParameters": {"name": "shadow-rag-flow"},
-                "responseElements": {"stateMachineArn": "arn:aws:states:ap-southeast-2:872792314127:stateMachine:shadow-rag-flow"},
+            {
+                "id": "eb-sfn-001",
+                "source": "aws.states",
+                "region": "ap-southeast-2",
+                "account": "872792314127",
+                "detail": {
+                    "eventName": "CreateStateMachine",
+                    "eventSource": "states.amazonaws.com",
+                    "requestParameters": {"name": "shadow-rag-flow"},
+                    "responseElements": {"stateMachineArn": "arn:aws:states:ap-southeast-2:872792314127:stateMachine:shadow-rag-flow"},
+                },
             },
-        },
-        {
-            "id": "eb-ecs-001",
-            "source": "aws.ecs",
-            "region": "ap-southeast-2",
-            "account": "872792314127",
-            "detail": {
-                "eventName": "RegisterTaskDefinition",
-                "eventSource": "ecs.amazonaws.com",
-                "requestParameters": {"family": "shadow-agent-worker"},
+            {
+                "id": "eb-ecs-001",
+                "source": "aws.ecs",
+                "region": "ap-southeast-2",
+                "account": "872792314127",
+                "detail": {
+                    "eventName": "RegisterTaskDefinition",
+                    "eventSource": "ecs.amazonaws.com",
+                    "requestParameters": {"family": "shadow-agent-worker"},
+                },
             },
-        },
-    ]
-    for ev in events:
-        out = process_eventbridge_event(ev, db_session_factory, settings=test_settings, tracer=tracer)
-        assert out["status"] == "processed"
-        assert out["event"]["action_taken"] == "upserted_registry"
+        ]
+        for ev in events:
+            out = process_eventbridge_event(ev, db_session_factory, settings=test_settings, tracer=tracer)
+            assert out["status"] == "processed"
+            assert out["event"]["action_taken"] == "upserted_registry"
+    finally:
+        provider.shutdown()

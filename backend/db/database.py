@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Generator
@@ -228,8 +229,55 @@ def ensure_schema_columns(engine: Engine) -> None:
     """Idempotently add Phase 2 columns to existing PostgreSQL or SQLite tables."""
     dialect = engine.dialect.name
     if dialect == "postgresql":
+        insp = inspect(engine)
+        existing_cols: Dict[str, set[str]] = {}
+        existing_indexes: Dict[str, set[str]] = {}
+        pending: list[str] = []
+
+        for stmt in _POSTGRES_MIGRATION_STATEMENTS:
+            col_match = re.match(
+                r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+(\w+)\b",
+                stmt,
+                re.IGNORECASE,
+            )
+            if col_match:
+                table_name, col_name = col_match.group(1), col_match.group(2)
+                if table_name not in existing_cols:
+                    existing_cols[table_name] = (
+                        {c["name"] for c in insp.get_columns(table_name)}
+                        if insp.has_table(table_name)
+                        else set()
+                    )
+                if col_name in existing_cols[table_name]:
+                    continue
+                pending.append(stmt)
+                continue
+
+            idx_match = re.match(
+                r"^\s*CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+(\w+)\s+ON\s+(\w+)\b",
+                stmt,
+                re.IGNORECASE,
+            )
+            if idx_match:
+                idx_name, table_name = idx_match.group(1), idx_match.group(2)
+                if table_name not in existing_indexes:
+                    existing_indexes[table_name] = (
+                        {idx["name"] for idx in insp.get_indexes(table_name) if idx.get("name")}
+                        if insp.has_table(table_name)
+                        else set()
+                    )
+                if idx_name in existing_indexes[table_name]:
+                    continue
+                pending.append(stmt)
+                continue
+
+            pending.append(stmt)
+
+        if not pending:
+            return
+
         with engine.begin() as conn:
-            for stmt in _POSTGRES_MIGRATION_STATEMENTS:
+            for stmt in pending:
                 conn.execute(text(stmt))
         return
 
