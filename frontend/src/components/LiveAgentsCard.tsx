@@ -34,7 +34,7 @@ export function LiveAgentsCard({ systems, onInspectSystem }: LiveAgentsCardProps
     if (s.lifecycle_status === "missing_in_aws") return false;
     if (s.discovery_source === "self_dogfood") return false;
     const hasBehavioral = Boolean(s.agent_indicators?.behavioral_profile);
-    return s.discovery_source !== "s3_manifest" || hasBehavioral;
+    return hasBehavioral || s.aws_service === "bedrock-agentcore";
   });
 
   return (

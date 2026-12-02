@@ -1,36 +1,28 @@
 {
-  "phase": "phase_uniform_verified",
-  "expected_positives": 38,
-  "expected_negatives": 14,
+  "phase": "behavioral_stealth_v5",
+  "expected_positives": 35,
+  "expected_negatives": 16,
   "expected_ambiguous": 3,
-  "registry_discovered_non_platform": 42,
-  "excluded_missing_in_aws_rows": 4,
-  "generated_at": "2026-12-01T17:31:38.063363+00:00",
+  "registry_discovered_non_platform": 55,
+  "excluded_missing_in_aws_rows": 11,
+  "generated_at": "2026-12-02T12:48:46.134439+00:00",
   "overall": {
-    "tp": 36,
+    "tp": 32,
     "fp": 0,
-    "fn": 2,
+    "fn": 3,
     "precision": 1.0,
-    "recall": 0.9474,
-    "f1": 0.973,
-    "tn": 14
+    "recall": 0.9143,
+    "f1": 0.9552,
+    "tn": 16
   },
   "per_tier": {
-    "tier_0": {
-      "tp": 12,
-      "fp": 0,
-      "fn": 0,
-      "precision": 1.0,
-      "recall": 1.0,
-      "f1": 1.0
-    },
     "tier_1": {
-      "tp": 12,
+      "tp": 16,
       "fp": 0,
-      "fn": 2,
+      "fn": 3,
       "precision": 1.0,
-      "recall": 0.8571,
-      "f1": 0.9231
+      "recall": 0.8421,
+      "f1": 0.9143
     },
     "tier_2": {
       "tp": 9,
@@ -47,17 +39,32 @@
       "precision": 1.0,
       "recall": 1.0,
       "f1": 1.0
+    },
+    "tier_4": {
+      "tp": 4,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
     }
   },
   "agentic_accuracy": {
-    "correct": 36,
-    "total": 36,
-    "accuracy": 1.0,
-    "mismatches": []
+    "correct": 31,
+    "total": 32,
+    "accuracy": 0.9688,
+    "mismatches": [
+      {
+        "name": "truvanai-demo-sfn-agent-loop",
+        "expected_agentic": true,
+        "actual_agentic": false,
+        "workload_key": "live-sfn-truvanai-demo-sfn-agent-loop"
+      }
+    ]
   },
   "risk_tier_accuracy": {
-    "correct": 14,
-    "total": 14,
+    "correct": 2,
+    "total": 2,
     "accuracy": 1.0,
     "mismatches": []
   },
@@ -80,6 +87,15 @@
         "iam"
       ],
       "note": "Dedicated Step Functions role with bedrock:InvokeModel"
+    },
+    {
+      "name": "customer-ops-agent-exec-role",
+      "resource_type": "iam_role",
+      "tier": 1,
+      "expected_channels": [
+        "iam"
+      ],
+      "note": "Live Lambda execution role with Bedrock InvokeModel/Converse permissions"
     }
   ],
   "ambiguous": [
@@ -107,11 +123,125 @@
   ],
   "unmatched_registry_rows": [
     {
+      "workload_key": "customer-refund-agent",
+      "name": "CustomerRefundAgent",
+      "aws_service": "bedrock-agent",
+      "arns": [
+        "arn:aws:bedrock:ap-southeast-2:872792314127:agent/AGREFUND91",
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:truvanai-refund-action-group"
+      ]
+    },
+    {
+      "workload_key": "demand-forecast-pipeline",
+      "name": "DemandForecastPipeline",
+      "aws_service": "sagemaker",
+      "arns": [
+        "arn:aws:sagemaker:ap-southeast-2:872792314127:processing-job/truvanai-demand-forecast"
+      ]
+    },
+    {
+      "workload_key": "devops-pr-review-agent",
+      "name": "DevOpsPRReviewAgent",
+      "aws_service": "lambda",
+      "arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:truvanai-pr-review-agent"
+      ]
+    },
+    {
+      "workload_key": "email-summarizer-endpoint",
+      "name": "EmailSummarizerEndpoint",
+      "aws_service": "lambda",
+      "arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:truvanai-email-summarizer"
+      ]
+    },
+    {
+      "workload_key": "finops-multi-agent-orchestrator",
+      "name": "FinOpsMultiAgentOrchestrator",
+      "aws_service": "ecs",
+      "arns": [
+        "arn:aws:ecs:ap-southeast-2:872792314127:service/truvanai-finops-multi-agent"
+      ]
+    },
+    {
+      "workload_key": "fraud-scoring-realtime-ml",
+      "name": "FraudScoringRealtimeML",
+      "aws_service": "sagemaker",
+      "arns": [
+        "arn:aws:sagemaker:ap-southeast-2:872792314127:endpoint/truvanai-fraud-lgbm-rt"
+      ]
+    },
+    {
+      "workload_key": "hr-resume-screening-agent",
+      "name": "HRResumeScreeningAgent",
+      "aws_service": "bedrock-agent",
+      "arns": [
+        "arn:aws:bedrock:ap-southeast-2:872792314127:agent/AGHRREC42"
+      ]
+    },
+    {
+      "workload_key": "legal-doc-search-rag",
+      "name": "LegalDocSearchRAG",
+      "aws_service": "bedrock",
+      "arns": [
+        "arn:aws:bedrock:ap-southeast-2:872792314127:knowledge-base/KBLEGAL01"
+      ]
+    },
+    {
+      "workload_key": "live-agentcore-claims_adjudication_harness",
+      "name": "claims_adjudication_harness",
+      "aws_service": "bedrock-agentcore",
+      "arns": [
+        "arn:aws:bedrock-agentcore:ap-southeast-2:872792314127:harness/claims_adjudication_harness-ADjQfbvIXf"
+      ]
+    },
+    {
+      "workload_key": "live-agentcore-harness_claims_adjudication_harness",
+      "name": "harness_claims_adjudication_harness",
+      "aws_service": "bedrock-agentcore",
+      "arns": [
+        "arn:aws:bedrock-agentcore:ap-southeast-2:872792314127:runtime/harness_claims_adjudication_harness-7WEsgFC8ev"
+      ]
+    },
+    {
+      "workload_key": "live-ecs-payments-fraud-scorer",
+      "name": "payments-fraud-scorer",
+      "aws_service": "ecs",
+      "arns": [
+        "arn:aws:ecs:ap-southeast-2:872792314127:task-definition/payments-fraud-scorer:6"
+      ]
+    },
+    {
       "workload_key": "live-ecs-truvanai-production-api",
       "name": "truvanai-production-api",
       "aws_service": "ecs",
       "arns": [
         "arn:aws:ecs:ap-southeast-2:872792314127:task-definition/truvanai-production-api:1"
+      ]
+    },
+    {
+      "workload_key": "sales-rfp-drafting-agent",
+      "name": "SalesRFPDraftingAgent",
+      "aws_service": "ecs",
+      "arns": [
+        "arn:aws:ecs:ap-southeast-2:872792314127:service/truvanai-rfp-agent"
+      ]
+    },
+    {
+      "workload_key": "secops-incident-responder",
+      "name": "SecOpsIncidentResponder",
+      "aws_service": "lambda",
+      "arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:truvanai-secops-orchestrator",
+        "arn:aws:wafv2:ap-southeast-2:872792314127:regional/ipset/truvanai-blocklist"
+      ]
+    },
+    {
+      "workload_key": "shadow-bedrock-caller-i-05453b8a28325f298",
+      "name": "BedrockCaller:i-05453b8a28325f298",
+      "aws_service": "bedrock-runtime",
+      "arns": [
+        "arn:aws:sts::872792314127:assumed-role/truvanai-demo-ds-notebook-role/i-05453b8a28325f298"
       ]
     },
     {
@@ -136,6 +266,30 @@
       "aws_service": "bedrock-runtime",
       "arns": [
         "arn:aws:sts::872792314127:assumed-role/truvanai-demo-ds-notebook-role/notebook-sess-02"
+      ]
+    },
+    {
+      "workload_key": "shadow-iam-bedrock-agent-claims-role",
+      "name": "bedrock-agent-claims-role",
+      "aws_service": "iam",
+      "arns": [
+        "arn:aws:iam::872792314127:role/bedrock-agent-claims-role"
+      ]
+    },
+    {
+      "workload_key": "shadow-marketing-copy-bot",
+      "name": "ShadowMarketingCopyBot",
+      "aws_service": "lambda",
+      "arns": [
+        "arn:aws:lambda:ap-southeast-2:872792314127:function:mkt-shadow-copy-agent"
+      ]
+    },
+    {
+      "workload_key": "support-ticket-classifier",
+      "name": "SupportTicketClassifier",
+      "aws_service": "sagemaker",
+      "arns": [
+        "arn:aws:sagemaker:ap-southeast-2:872792314127:endpoint/truvanai-ticket-xgb"
       ]
     }
   ]
