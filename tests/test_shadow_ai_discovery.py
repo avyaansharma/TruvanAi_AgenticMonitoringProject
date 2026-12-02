@@ -331,9 +331,12 @@ def test_crawler_discovers_all_convention_free_shadow_ai_signals(db_session_fact
         assert ecs_row.discovery_source == "ecs_task_def"
         assert "should-never-appear-in-db" not in (ecs_row.description or "")
 
-        # Step Functions, API Gateway, Bedrock Invocation Log, DNS Egress, Wild CW, CloudTrail
+        # Step Functions, API Gateway (stitched into canonical Lambda), Bedrock Invocation Log, DNS Egress, Wild CW, CloudTrail
         assert rows["live-sfn-contract-clause-extractor"].discovery_source == "step_functions"
-        assert rows["live-apigw-shadow-chat-gateway"].discovery_source == "api_gateway"
+        assert "live-apigw-shadow-chat-gateway" not in rows
+        assert any(
+            "/apis/api123" in arn for arn in (rows["live-lambda-billing-csv-helper"].aws_resource_arns or [])
+        )
         assert rows["shadow-bedrock-caller-dev-laptop-shadow"].discovery_source == "bedrock_invocation_log"
         assert rows["shadow-egress-api-openai-com"].discovery_source == "network_llm_egress"
         assert rows["shadow-egress-api-anthropic-com"].discovery_source == "network_llm_egress"

@@ -24,6 +24,11 @@ from opentelemetry.trace import SpanKind
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
+from backend.agents.behavioral_analyzer import (
+    DEFAULT_BEDROCK_LOG_GROUP,
+    DEFAULT_DNS_LOG_GROUP,
+    analyze_behavioral_telemetry,
+)
 from backend.agents.classifier import (
     CLASSIFIER_VERSION,
     build_iso42001_controls_matrix,
@@ -204,7 +209,7 @@ def _build_aws_clients(
             clients[svc] = sess.client(svc, region_name=region)
         else:
             clients[svc] = sess.client(svc, region_name=region, config=_POOL_CONFIG)
-    for opt_svc in ("iam", "ecs", "stepfunctions", "apigateway", "apigatewayv2", "cloudtrail"):
+    for opt_svc in ("iam", "ecs", "stepfunctions", "apigateway", "apigatewayv2", "cloudtrail", "bedrock-agentcore-control"):
         try:
             if boto_session is not None:
                 clients[opt_svc] = sess.client(opt_svc, region_name=region)
@@ -859,6 +864,80 @@ def _load_telemetry_stats_by_workload(db: Session) -> Dict[str, Dict[str, Any]]:
     return stats
 
 
+def _probe_bedrock_agentcore(
+    ac: Any, account_id: str, region: str
+) -> Tuple[Dict[str, Dict[str, Any]], int, bool, List[str]]:
+    """Probe Amazon Bedrock AgentCore Harnesses and Runtimes."""
+    entries: Dict[str, Dict[str, Any]] = {}
+    warn: List[str] = []
+    if ac is None:
+        return entries, 0, False, warn
+    total = 0
+    ok = False
+    try:
+        if hasattr(ac, "list_harnesses"):
+            for h in ac.list_harnesses(maxResults=50).get("harnesses", []) or []:
+                total += 1
+                h_name = str(h.get("harnessName") or h.get("name") or "agentcore-harness")
+                h_id = str(h.get("harnessId") or h.get("id") or h_name)
+                h_arn = str(h.get("harnessArn") or h.get("arn") or f"arn:aws:bedrock-agentcore:{region}:{account_id}:harness/{h_id}")
+                wkey = f"live-agentcore-{_slugify_key(h_name)}"
+                entries[wkey] = {
+                    "workload_key": wkey,
+                    "discovery_source": "live_aws_api",
+                    "s3_uris": [],
+                    "otel_traces": [],
+                    "aws_account_id": account_id,
+                    "aws_region": region,
+                    "manifest": {
+                        "workload_key": wkey,
+                        "name": h_name,
+                        "description": "Live Amazon Bedrock AgentCore Harness discovered via AWS API",
+                        "business_unit": "Cloud Platform",
+                        "aws_service": "bedrock-agentcore",
+                        "aws_resource_arns": [h_arn],
+                        "runtime_framework": "aws-bedrock-agentcore",
+                        "orchestration_pattern": "bedrock_agentcore_loop",
+                        "iam_permission_scope": "read_write",
+                        "monitoring_enabled": True,
+                    },
+                }
+            ok = True
+        if hasattr(ac, "list_agent_runtimes"):
+            for rt in ac.list_agent_runtimes(maxResults=50).get("agentRuntimes", []) or []:
+                total += 1
+                rt_name = str(rt.get("agentRuntimeName") or "agentcore-runtime")
+                rt_id = str(rt.get("agentRuntimeId") or rt_name)
+                rt_arn = str(rt.get("agentRuntimeArn") or f"arn:aws:bedrock-agentcore:{region}:{account_id}:runtime/{rt_id}")
+                wkey = f"live-agentcore-{_slugify_key(rt_name)}"
+                entries[wkey] = {
+                    "workload_key": wkey,
+                    "discovery_source": "live_aws_api",
+                    "s3_uris": [],
+                    "otel_traces": [],
+                    "aws_account_id": account_id,
+                    "aws_region": region,
+                    "manifest": {
+                        "workload_key": wkey,
+                        "name": rt_name,
+                        "description": rt.get("description") or "Live Amazon Bedrock AgentCore Runtime discovered via AWS API",
+                        "business_unit": "Cloud Platform",
+                        "aws_service": "bedrock-agentcore",
+                        "aws_resource_arns": [rt_arn],
+                        "runtime_framework": "aws-bedrock-agentcore",
+                        "orchestration_pattern": "bedrock_agentcore_loop",
+                        "iam_permission_scope": "read_write",
+                        "monitoring_enabled": True,
+                    },
+                }
+            ok = True
+    except ClientError as exc:
+        warn.append(f"Live bedrock-agentcore probe skipped: {exc.response.get('Error', {}).get('Code', exc)}")
+    except Exception as exc:
+        warn.append(f"Live bedrock-agentcore probe note: {exc}")
+    return entries, total, ok, warn
+
+
 def _probe_bedrock_agents(
     ba: Any, account_id: str, region: str, max_pages: int
 ) -> Tuple[Dict[str, Dict[str, Any]], int, bool, List[str]]:
@@ -1353,6 +1432,243 @@ def _probe_cloudtrail(ct_client: Any) -> Tuple[Dict[str, Dict[str, Any]], int, b
     return entries, 0, False, warn
 
 
+_LAMBDA_ARN_FN_RE = re.compile(r"arn:aws:lambda:[^:]*:[^:]*:function:([A-Za-z0-9_-]+)")
+
+
+def _extract_assumed_role_session_name(identifier: str) -> str:
+    """Return the STS session/function name from an assumed-role ARN or caller string."""
+    s = str(identifier or "").strip()
+    if "assumed-role/" in s:
+        after = s.split("assumed-role/", 1)[1]
+        parts = [p for p in after.split("/") if p]
+        if len(parts) >= 2:
+            return parts[-1]
+    if "/" in s:
+        return s.rsplit("/", 1)[-1]
+    return s
+
+
+def _match_behavioral_profile(
+    wkey: str,
+    entry: Dict[str, Any],
+    profiles_by_identity: Dict[str, Dict[str, Any]],
+    profiles_by_workload: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any] | None:
+    """Find the most specific behavioral_profile for a live discovery entry."""
+    manifest = entry.get("manifest") or {}
+    for arn in manifest.get("aws_resource_arns") or []:
+        if arn in profiles_by_identity:
+            return profiles_by_identity[arn]
+
+    fn_name = str(manifest.get("name") or "").strip()
+    if fn_name:
+        if f"lambda:{fn_name}" in profiles_by_identity:
+            return profiles_by_identity[f"lambda:{fn_name}"]
+        if fn_name in profiles_by_workload:
+            return profiles_by_workload[fn_name]
+        fn_lower = fn_name.lower()
+        for wk, prof in profiles_by_workload.items():
+            if wk.lower() == fn_lower:
+                return prof
+        for cid, prof in profiles_by_identity.items():
+            if _extract_assumed_role_session_name(cid).lower() == fn_lower:
+                return prof
+
+    if wkey.startswith("live-lambda-"):
+        short = wkey[len("live-lambda-") :]
+        for wk, prof in profiles_by_workload.items():
+            if _slugify_key(wk) == short or wk.lower() == short:
+                return prof
+    return None
+
+
+def _correlate_live_entities(
+    live_entries: Dict[str, Dict[str, Any]],
+    behavioral_result: Dict[str, Any] | None = None,
+    lambda_functions: List[Dict[str, Any]] | None = None,
+    account_id: str = "",
+    region: str = "",
+) -> Dict[str, Dict[str, Any]]:
+    """Correlate CloudTrail, Bedrock caller, and API Gateway entities into canonical workloads.
+
+    - Stitches ``assumed-role/<role>/<fn-name>`` callers (CloudTrail + Bedrock logs) into
+      ``live-lambda-<fn>`` by exact function/session name (never merging distinct Lambdas
+      that happen to share an IAM role).
+    - Stitches ``live-apigw-*`` entries pointing to ``arn:aws:lambda:...:function:<fn>``
+      into ``live-lambda-<fn>``, attaching API Gateway metadata onto the canonical Lambda.
+    - Attaches matched ``behavioral_profile`` dicts onto canonical workload entries.
+    """
+    beh = behavioral_result or {}
+    profiles_by_identity: Dict[str, Dict[str, Any]] = beh.get("profiles_by_identity") or {}
+    profiles_by_workload: Dict[str, Dict[str, Any]] = beh.get("profiles_by_workload") or {}
+
+    # 0. Surface stealth Lambdas discovered only via behavioral telemetry (non-non_ai)
+    if lambda_functions and profiles_by_workload:
+        for fn in lambda_functions:
+            fn_name = str(fn.get("FunctionName") or "").strip()
+            if not fn_name:
+                continue
+            wkey = f"live-lambda-{fn_name.lower()}"
+            if wkey in live_entries:
+                continue
+            prof = (
+                profiles_by_identity.get(f"lambda:{fn_name}")
+                or profiles_by_workload.get(fn_name)
+                or next((p for k, p in profiles_by_workload.items() if k.lower() == fn_name.lower()), None)
+            )
+            if prof and prof.get("inferred_behavior_class") not in (None, "non_ai"):
+                fn_arn = str(fn.get("FunctionArn") or "")
+                live_entries[wkey] = {
+                    "workload_key": wkey,
+                    "discovery_source": "live_aws_api",
+                    "s3_uris": [],
+                    "otel_traces": [],
+                    "aws_account_id": account_id,
+                    "aws_region": region,
+                    "shadow_signals": [f"behavioral:{prof.get('inferred_behavior_class')}"],
+                    "manifest": {
+                        "workload_key": wkey,
+                        "name": fn_name,
+                        "description": (
+                            f"{fn.get('Description')} [Behavioral AI: {prof.get('inferred_behavior_class')}]"
+                            if fn.get("Description")
+                            else f"AWS Lambda AI workload detected via behavioral telemetry ({prof.get('inferred_behavior_class')})"
+                        ),
+                        "business_unit": "Unassigned (Shadow AI)",
+                        "owner_email": "",
+                        "aws_service": "lambda",
+                        "aws_resource_arns": [fn_arn] if fn_arn else [],
+                        "runtime_framework": str(fn.get("Runtime", "aws-lambda")),
+                        "orchestration_pattern": (
+                            "agent_loop"
+                            if prof.get("inferred_behavior_class") == "autonomous_agent"
+                            else str(prof.get("inferred_behavior_class") or "single_shot_llm")
+                        ),
+                        "iam_permission_scope": "read_write" if prof.get("observed_write_actions") else "read_only",
+                        "impact_assessment_status": "not_started",
+                        "monitoring_enabled": False,
+                    },
+                }
+
+    # 1. Index canonical Lambda entries strictly by function name (never by IAM role)
+    lambda_by_fn_lower: Dict[str, str] = {}
+    lambda_by_fn_slug: Dict[str, str] = {}
+    for wkey, entry in live_entries.items():
+        if not wkey.startswith("live-lambda-"):
+            continue
+        fn_name = str((entry.get("manifest") or {}).get("name") or wkey[len("live-lambda-") :]).strip()
+        if fn_name:
+            lambda_by_fn_lower[fn_name.lower()] = wkey
+            lambda_by_fn_slug[_slugify_key(fn_name)] = wkey
+        lambda_by_fn_slug[wkey[len("live-lambda-") :]] = wkey
+
+    def _resolve_lambda_wkey(candidate_name: str) -> str | None:
+        c = str(candidate_name or "").strip()
+        if not c:
+            return None
+        return lambda_by_fn_lower.get(c.lower()) or lambda_by_fn_slug.get(_slugify_key(c))
+
+    def _merge_into_target(target_wkey: str, src_wkey: str, src_entry: Dict[str, Any]) -> None:
+        target = live_entries[target_wkey]
+        t_manifest = target.setdefault("manifest", {})
+        s_manifest = src_entry.get("manifest") or {}
+
+        merged_signals = list(target.get("shadow_signals") or [])
+        for sig in src_entry.get("shadow_signals") or []:
+            if sig not in merged_signals:
+                merged_signals.append(sig)
+        target["shadow_signals"] = merged_signals
+
+        t_arns = list(t_manifest.get("aws_resource_arns") or [])
+        for arn in s_manifest.get("aws_resource_arns") or []:
+            if arn and arn not in t_arns:
+                t_arns.append(arn)
+        t_manifest["aws_resource_arns"] = t_arns
+
+        if s_manifest.get("current_model") and not t_manifest.get("current_model"):
+            t_manifest["current_model"] = s_manifest["current_model"]
+            if s_manifest.get("model_provider"):
+                t_manifest["model_provider"] = s_manifest["model_provider"]
+        if src_entry.get("cloudwatch_log_group") and not target.get("cloudwatch_log_group"):
+            target["cloudwatch_log_group"] = src_entry["cloudwatch_log_group"]
+
+        correlated = list(target.get("correlated_entities") or [])
+        if src_wkey not in correlated:
+            correlated.append(src_wkey)
+        target["correlated_entities"] = correlated
+
+    to_remove: List[str] = []
+
+    # 2. Stitch CloudTrail & Bedrock caller entries matching a canonical Lambda by session/fn name
+    for src_wkey, src_entry in list(live_entries.items()):
+        if src_wkey.startswith("shadow-bedrock-caller-") or src_wkey.startswith("shadow-ct-"):
+            s_manifest = src_entry.get("manifest") or {}
+            candidates: List[str] = []
+            for arn in s_manifest.get("aws_resource_arns") or []:
+                candidates.append(_extract_assumed_role_session_name(arn))
+            raw_name = str(s_manifest.get("name") or "")
+            for prefix in ("BedrockCaller:", "CloudTrailCaller:"):
+                if raw_name.startswith(prefix):
+                    candidates.append(_extract_assumed_role_session_name(raw_name[len(prefix) :]))
+            if src_wkey.startswith("shadow-bedrock-caller-"):
+                candidates.append(src_wkey[len("shadow-bedrock-caller-") :])
+            elif src_wkey.startswith("shadow-ct-"):
+                candidates.append(src_wkey[len("shadow-ct-") :])
+
+            matched_target: str | None = None
+            for cand in candidates:
+                matched_target = _resolve_lambda_wkey(cand)
+                if matched_target:
+                    break
+            if matched_target and matched_target != src_wkey:
+                _merge_into_target(matched_target, src_wkey, src_entry)
+                to_remove.append(src_wkey)
+
+    # 3. Stitch live-apigw-* entries pointing to a canonical Lambda into live-lambda-<fn>
+    for src_wkey, src_entry in list(live_entries.items()):
+        if not src_wkey.startswith("live-apigw-"):
+            continue
+        s_manifest = src_entry.get("manifest") or {}
+        text_blobs: List[str] = (
+            list(src_entry.get("integration_uris") or [])
+            + list(src_entry.get("shadow_signals") or [])
+            + [str(s_manifest.get("description") or "")]
+        )
+        matched_targets: List[str] = []
+        matched_uris: List[str] = []
+        for blob in text_blobs:
+            for m in _LAMBDA_ARN_FN_RE.finditer(str(blob)):
+                t_wkey = _resolve_lambda_wkey(m.group(1))
+                if t_wkey and t_wkey not in matched_targets:
+                    matched_targets.append(t_wkey)
+                matched_uris.append(m.group(0))
+        if matched_targets:
+            apigw_meta = {
+                "workload_key": src_wkey,
+                "api_name": str(s_manifest.get("name") or src_wkey),
+                "arns": list(s_manifest.get("aws_resource_arns") or []),
+                "integration_uris": sorted(set(src_entry.get("integration_uris") or matched_uris)),
+            }
+            for t_wkey in matched_targets:
+                _merge_into_target(t_wkey, src_wkey, src_entry)
+                endpoints = list(live_entries[t_wkey].get("api_gateway_endpoints") or [])
+                endpoints.append(apigw_meta)
+                live_entries[t_wkey]["api_gateway_endpoints"] = endpoints
+            to_remove.append(src_wkey)
+
+    for rk in to_remove:
+        live_entries.pop(rk, None)
+
+    # 4. Attach matched behavioral_profile onto every canonical workload
+    if profiles_by_identity or profiles_by_workload:
+        for wkey, entry in live_entries.items():
+            prof = _match_behavioral_profile(wkey, entry, profiles_by_identity, profiles_by_workload)
+            if prof is not None:
+                entry["behavioral_profile"] = dict(prof)
+
+    return live_entries
+
+
 def collect_live_aws_probes(
     aws_clients: Dict[str, Any],
     account_id: str,
@@ -1418,6 +1734,7 @@ def collect_live_aws_probes(
             f_sfn = wave1_pool.submit(_probe_sfn_descriptions, aws_clients.get("stepfunctions"))
             f_apigw = wave1_pool.submit(_probe_apigw_raw, aws_clients.get("apigateway"), aws_clients.get("apigatewayv2"))
             f_ct = wave1_pool.submit(_probe_cloudtrail, aws_clients.get("cloudtrail"))
+            f_ac = wave1_pool.submit(_probe_bedrock_agentcore, aws_clients.get("bedrock-agentcore-control"), account_id, region)
 
             logs_client = aws_clients["logs"]
 
@@ -1449,9 +1766,11 @@ def collect_live_aws_probes(
             sfn_described, sfn_ok, sfn_w = f_sfn.result()
             v2_apis, v1_apis, apigw_ok, apigw_w = f_apigw.result()
             ct_entries, ct_cnt, ct_ok, ct_w = f_ct.result()
+            ac_entries, ac_cnt, ac_ok, ac_w = f_ac.result()
             all_lgs, cw_list_w = f_cw_lgs.result()
 
         live_entries.update(ba_entries)
+        live_entries.update(ac_entries)
         live_entries.update(kb_entries)
         live_entries.update(sm_entries)
         for wkey, entry in ct_entries.items():
@@ -1461,6 +1780,7 @@ def collect_live_aws_probes(
         discovered_guardrails.extend(gr_list)
 
         counts["bedrock_agents"] = ba_cnt
+        counts["bedrock_agentcore"] = ac_cnt
         counts["bedrock_knowledge_bases"] = kb_cnt
         counts["bedrock_guardrails"] = gr_cnt
         counts["sagemaker_endpoints"] = sm_cnt
@@ -1697,6 +2017,7 @@ def collect_live_aws_probes(
                     "otel_traces": [],
                     "aws_account_id": account_id,
                     "aws_region": region,
+                    "integration_uris": matched_uris,
                     "shadow_signals": [f"apigw_integration:{u[:60]}" for u in matched_uris[:3]],
                     "manifest": {
                         "workload_key": wkey,
@@ -1925,6 +2246,38 @@ def collect_live_aws_probes(
                         })
             probe_ok["bedrock_invocation_logs"] = True
             probe_ok["egress_wild_logs"] = True
+
+        # Wave 3: Zero-Interference Behavioral Telemetry & Entity Correlation
+        lambda_fn_names = [str(fn.get("FunctionName") or "") for fn in fns if fn.get("FunctionName")]
+        behavioral_result: Dict[str, Any] = {}
+        try:
+            b_lg = sorted(bedrock_log_groups)[0] if bedrock_log_groups else DEFAULT_BEDROCK_LOG_GROUP
+            dns_lg = next(
+                (lg for lg in all_lgs if "route53" in lg.lower() or "resolver" in lg.lower()),
+                DEFAULT_DNS_LOG_GROUP,
+            )
+            behavioral_result = analyze_behavioral_telemetry(
+                logs_client=aws_clients.get("logs"),
+                cloudtrail_client=aws_clients.get("cloudtrail"),
+                s3_client=aws_clients.get("s3"),
+                bedrock_log_group=b_lg,
+                dns_log_group=dns_lg,
+                lambda_names=lambda_fn_names or None,
+                iam_role_permissions=ai_role_actions or None,
+            )
+            for bw in (behavioral_result.get("summary") or {}).get("warnings") or []:
+                logger.debug("Behavioral telemetry note: %s", bw)
+        except Exception as exc:
+            local_warn.append(f"Behavioral telemetry analysis skipped: {exc}")
+            behavioral_result = {}
+
+        _correlate_live_entities(
+            live_entries,
+            behavioral_result=behavioral_result,
+            lambda_functions=fns,
+            account_id=account_id,
+            region=region,
+        )
 
         for k, v in counts.items():
             probe_span.set_attribute(f"truvanai.live_{k}", v)

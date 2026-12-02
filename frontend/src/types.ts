@@ -13,6 +13,19 @@ export interface Iso42001ControlEntry {
   evidence: string;
 }
 
+export interface BehavioralProfile {
+  inferred_behavior_class?: string;
+  behavior_confidence?: number;
+  has_runtime_guardrail?: boolean;
+  observed_aws_actions?: string[];
+  observed_write_actions?: string[];
+  touched_pii_resources?: string[];
+  iam_least_privilege_gap?: boolean;
+  interleaved_tool_loops?: number;
+  read_then_llm_only?: number;
+  evidence_sources?: string[];
+}
+
 export interface AgentIndicators {
   has_tools_spec?: boolean;
   tool_count?: number;
@@ -21,6 +34,7 @@ export interface AgentIndicators {
   has_write_iam_scope?: boolean;
   uses_agent_runtime?: boolean;
   agent_signal_score?: number;
+  behavioral_profile?: BehavioralProfile;
 }
 
 export interface RegistrySystem {

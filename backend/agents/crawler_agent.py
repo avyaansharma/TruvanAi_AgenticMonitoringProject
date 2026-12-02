@@ -19,9 +19,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.agents.classifier import (
     build_iso42001_controls_matrix,
+    classify_and_recommend,
     classify_and_recommend_batch,
     compute_evidence_hash,
     extract_structural_indicators,
+    is_high_confidence_behavioral,
 )
 from backend.agents.crawler_helpers import (
     _AI_IAM_ACTION_PREFIXES,
@@ -34,6 +36,7 @@ from backend.agents.crawler_helpers import (
     _WILD_LOG_AI_PATTERNS,
     _build_aws_clients,
     _compute_s3_warm_hash,
+    _correlate_live_entities,
     _detect_ssm_config_drift,
     _ensure_self_dogfood_agents,
     _extract_ai_actions_from_policy_doc,
@@ -63,6 +66,7 @@ __all__ = [
     "_WILD_LOG_AI_PATTERNS",
     "_build_aws_clients",
     "_compute_s3_warm_hash",
+    "_correlate_live_entities",
     "_detect_ssm_config_drift",
     "_ensure_self_dogfood_agents",
     "_extract_ai_actions_from_policy_doc",
@@ -353,6 +357,7 @@ def run_crawler_agent(
         non_agents_count = 0
         gemini_classified_count = 0
         heuristic_classified_count = 0
+        deterministic_classified_count = 0
         cached_count = 0
         reclassified_count = 0
         gemini_calls_made = 0
@@ -571,6 +576,17 @@ def run_crawler_agent(
             for wkey, live_ev in live_entries.items():
                 if wkey not in evidence_by_key:
                     evidence_by_key[wkey] = live_ev
+                else:
+                    if live_ev.get("behavioral_profile") and not evidence_by_key[wkey].get("behavioral_profile"):
+                        evidence_by_key[wkey]["behavioral_profile"] = live_ev["behavioral_profile"]
+                    if live_ev.get("api_gateway_endpoints"):
+                        evidence_by_key[wkey].setdefault("api_gateway_endpoints", []).extend(
+                            live_ev["api_gateway_endpoints"]
+                        )
+                    if live_ev.get("correlated_entities"):
+                        evidence_by_key[wkey].setdefault("correlated_entities", []).extend(
+                            live_ev["correlated_entities"]
+                        )
 
             # Cross-check / attach account-level Bedrock Guardrails metadata
             unique_account_guardrails = sorted(set(account_guardrails))
@@ -611,7 +627,7 @@ def run_crawler_agent(
                     not force_reclassify
                     and existing is not None
                     and existing.evidence_hash == ev_hash
-                    and existing.classification_source == "gemini"
+                    and existing.classification_source in ("gemini", "behavioral_deterministic")
                 ):
                     # Cache Hit! Zero Gemini calls — still refresh deterministic Annex A matrix & timestamps
                     eff_manifest = dict(manifest)
@@ -649,9 +665,19 @@ def run_crawler_agent(
                 else:
                     workloads_to_classify.append(ev)
 
-            # Micro-batched Gemini classification for changed/new workloads (batch_size=5)
-            # Each `chat` OTel span wraps the actual Gemini generate_content() call for real duration & TPS.
+            # Micro-batched Gemini classification for changed/new workloads with confidence <= 0.8 (batch_size=5).
+            # Workloads with high-confidence behavioral telemetry (> 0.8) short-circuit deterministically.
             batch_results: Dict[str, Dict[str, Any]] = {}
+            gemini_queue: List[Dict[str, Any]] = []
+            for ev in workloads_to_classify:
+                wk = str(ev.get("workload_key") or "")
+                if is_high_confidence_behavioral(ev, threshold=0.8):
+                    det = classify_and_recommend(ev, cfg, genai_client=None)
+                    det["classification_source"] = "behavioral_deterministic"
+                    batch_results[wk] = det
+                else:
+                    gemini_queue.append(ev)
+
             step_cursor = 5
 
             def _next_chat_attrs() -> Dict[str, Any]:
@@ -660,15 +686,16 @@ def run_crawler_agent(
                 step_cursor += 1
                 return attrs
 
-            if workloads_to_classify:
-                batch_results, batch_telemetries = classify_and_recommend_batch(
-                    workloads_to_classify,
+            if gemini_queue:
+                g_results, batch_telemetries = classify_and_recommend_batch(
+                    gemini_queue,
                     cfg,
                     genai_client=genai_client,
                     batch_size=5,
                     tracer=tracer,
                     span_attrs_fn=_next_chat_attrs,
                 )
+                batch_results.update(g_results)
                 for b_tel in batch_telemetries:
                     wkeys_in_batch = b_tel.get("workload_keys") or []
                     if b_tel.get("gemini_call_made"):
@@ -741,6 +768,8 @@ def run_crawler_agent(
                     reclassified_count += 1
                 if classified["classification_source"] == "gemini":
                     gemini_classified_count += 1
+                elif classified["classification_source"] == "behavioral_deterministic":
+                    deterministic_classified_count += 1
                 else:
                     heuristic_classified_count += 1
 

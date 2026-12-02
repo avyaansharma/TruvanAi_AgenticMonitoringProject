@@ -481,3 +481,457 @@ def test_teardown_cli_requires_confirmation_flag() -> None:
     )
     assert proc.returncode != 0
     assert "yes-delete-demo-resources" in (proc.stderr + proc.stdout)
+
+
+def test_seed_behavioral_telemetry_infra_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SEED_BEHAVIORAL_LIVE", "1")
+    monkeypatch.setenv("SEED_CATALOG_LIMIT", "0")
+
+    class _FakeTrailS3(_FakeS3):
+        def __init__(self) -> None:
+            super().__init__(tag_set=[{"Key": "ManagedBy", "Value": "TruvanAI-Demo"}])
+            self.created_buckets: List[str] = []
+            self.bucket_policies: Dict[str, str] = {}
+
+        def head_bucket(self, Bucket: str) -> Dict[str, Any]:
+            if "cloudtrail" in Bucket and Bucket not in self.created_buckets:
+                raise _client_error("404", "HeadBucket")
+            return {}
+
+        def create_bucket(self, **kwargs: Any) -> Dict[str, Any]:
+            self.created_buckets.append(kwargs["Bucket"])
+            return {}
+
+        def put_bucket_tagging(self, **_kwargs: Any) -> Dict[str, Any]:
+            return {}
+
+        def put_bucket_policy(self, Bucket: str, Policy: str) -> Dict[str, Any]:
+            self.bucket_policies[Bucket] = Policy
+            return {}
+
+    class _FakeCloudTrail:
+        def __init__(self) -> None:
+            self.created_trails: List[Dict[str, Any]] = []
+            self.event_selectors: List[Dict[str, Any]] = []
+            self.started: List[str] = []
+
+        def create_trail(self, **kwargs: Any) -> Dict[str, Any]:
+            self.created_trails.append(kwargs)
+            return {"TrailARN": f"arn:aws:cloudtrail:ap-southeast-2:123456789012:trail/{kwargs['Name']}"}
+
+        def put_event_selectors(self, **kwargs: Any) -> Dict[str, Any]:
+            self.event_selectors.append(kwargs)
+            return {}
+
+        def start_logging(self, Name: str) -> Dict[str, Any]:
+            self.started.append(Name)
+            return {}
+
+    class _FakeBedrock:
+        def __init__(self) -> None:
+            self.logging_configs: List[Dict[str, Any]] = []
+
+        def put_model_invocation_logging_configuration(self, loggingConfig: Dict[str, Any]) -> Dict[str, Any]:
+            self.logging_configs.append(loggingConfig)
+            return {}
+
+    class _FakeEC2:
+        def describe_vpcs(self, **_kwargs: Any) -> Dict[str, Any]:
+            return {"Vpcs": [{"VpcId": "vpc-11112222"}]}
+
+    class _FakeRoute53Resolver:
+        def __init__(self) -> None:
+            self.created_configs: List[Dict[str, Any]] = []
+            self.associations: List[tuple[str, str]] = []
+
+        def list_resolver_query_log_configs(self, **_kwargs: Any) -> Dict[str, Any]:
+            return {"ResolverQueryLogConfigs": []}
+
+        def create_resolver_query_log_config(self, **kwargs: Any) -> Dict[str, Any]:
+            self.created_configs.append(kwargs)
+            return {"ResolverQueryLogConfig": {"Id": "rqlc-123", "Arn": "arn:aws:route53resolver:ap-southeast-2:123456789012:resolver-query-log-config/rqlc-123"}}
+
+        def associate_resolver_query_log_config(self, ResolverQueryLogConfigId: str, ResourceId: str) -> Dict[str, Any]:
+            self.associations.append((ResolverQueryLogConfigId, ResourceId))
+            return {}
+
+    s3 = _FakeTrailS3()
+    ct = _FakeCloudTrail()
+    br = _FakeBedrock()
+    r53r = _FakeRoute53Resolver()
+    fake_session = _FakeSession(
+        {
+            "sts": _FakeSTS(),
+            "s3": s3,
+            "ssm": _FakeSSM(),
+            "logs": _FakeLogs(),
+            "lambda": _FakeLambda(),
+            "stepfunctions": _FakeStepFunctions(exists=False),
+            "ecs": _FakeECS(),
+            "iam": _FakeIAM(),
+            "cloudtrail": ct,
+            "bedrock": br,
+            "ec2": _FakeEC2(),
+            "route53resolver": r53r,
+        }
+    )
+    monkeypatch.setattr("backend.aws.seeder.build_boto_session", lambda _cfg: fake_session)
+
+    result = seed_aws_estate(_dev_settings())
+    beh = result["behavioral_telemetry_seeded"]
+    assert beh is not None
+    assert beh["trail_bucket"] == "truvanai-cloudtrail-123456789012-ap-southeast-2"
+    assert "truvanai-cloudtrail-123456789012-ap-southeast-2" in s3.created_buckets
+    assert "truvanai-cloudtrail-123456789012-ap-southeast-2" in s3.bucket_policies
+    assert beh["trail_logging_started"] is True
+    assert beh["event_selectors_configured"] is True
+    assert len(ct.event_selectors[0]["AdvancedEventSelectors"]) == 4
+    assert ct.started == ["truvanai-behavioral-trail"]
+    assert beh["bedrock_s3_logging_enabled"] is True
+    assert br.logging_configs[-1]["s3Config"]["keyPrefix"] == "bedrock-logs/"
+    assert beh["resolver_config_id"] == "rqlc-123"
+    assert r53r.associations == [("rqlc-123", "vpc-11112222")]
+
+
+def test_teardown_behavioral_telemetry_resources(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeCloudTrailTeardown:
+        def __init__(self) -> None:
+            self.stopped: List[str] = []
+            self.deleted: List[str] = []
+
+        def describe_trails(self, **_kwargs: Any) -> Dict[str, Any]:
+            return {
+                "trailList": [
+                    {
+                        "Name": "truvanai-behavioral-trail",
+                        "TrailARN": "arn:aws:cloudtrail:ap-southeast-2:123456789012:trail/truvanai-behavioral-trail",
+                    }
+                ]
+            }
+
+        def list_tags(self, **_kwargs: Any) -> Dict[str, Any]:
+            return {
+                "ResourceTagList": [
+                    {"TagsList": [{"Key": "ManagedBy", "Value": "TruvanAI-Demo"}]}
+                ]
+            }
+
+        def stop_logging(self, Name: str) -> None:
+            self.stopped.append(Name)
+
+        def delete_trail(self, Name: str) -> None:
+            self.deleted.append(Name)
+
+    class _FakeRoute53ResolverTeardown:
+        def __init__(self) -> None:
+            self.disassociated: List[tuple[str, str]] = []
+            self.deleted_configs: List[str] = []
+
+        def list_resolver_query_log_configs(self, **_kwargs: Any) -> Dict[str, Any]:
+            return {
+                "ResolverQueryLogConfigs": [
+                    {
+                        "Id": "rqlc-123",
+                        "Name": "truvanai-vpc-dns-live",
+                        "Arn": "arn:aws:route53resolver:ap-southeast-2:123456789012:resolver-query-log-config/rqlc-123",
+                    }
+                ]
+            }
+
+        def list_tags_for_resource(self, **_kwargs: Any) -> Dict[str, Any]:
+            return {"Tags": [{"Key": "ManagedBy", "Value": "TruvanAI-Demo"}]}
+
+        def list_resolver_query_log_config_associations(self, **_kwargs: Any) -> Dict[str, Any]:
+            return {"ResolverQueryLogConfigAssociations": [{"ResourceId": "vpc-11112222"}]}
+
+        def disassociate_resolver_query_log_config(self, ResolverQueryLogConfigId: str, ResourceId: str) -> None:
+            self.disassociated.append((ResolverQueryLogConfigId, ResourceId))
+
+        def delete_resolver_query_log_config(self, ResolverQueryLogConfigId: str) -> None:
+            self.deleted_configs.append(ResolverQueryLogConfigId)
+
+    s3 = _FakeS3(tag_set=[{"Key": "ManagedBy", "Value": "TruvanAI-Demo"}])
+    logs = _FakeLogs(
+        {
+            "/aws/cloudtrail/truvanai-behavioral": {"ManagedBy": "TruvanAI-Demo"},
+            "/aws/route53/resolver-query-logs-live": {"ManagedBy": "TruvanAI-Demo"},
+        }
+    )
+    iam = _FakeIAM(
+        {"truvanai-cloudtrail-cw-role": [{"Key": "ManagedBy", "Value": "TruvanAI-Demo"}]}
+    )
+    ct = _FakeCloudTrailTeardown()
+    r53r = _FakeRoute53ResolverTeardown()
+
+    fake_session = _FakeSession(
+        {
+            "sts": _FakeSTS(),
+            "s3": s3,
+            "ssm": _FakeSSM(),
+            "logs": logs,
+            "events": _FakeEvents(tags=[{"Key": "ManagedBy", "Value": "TruvanAI-Demo"}]),
+            "lambda": _FakeLambda(),
+            "stepfunctions": _FakeStepFunctions(exists=False),
+            "ecs": _FakeECS(),
+            "iam": iam,
+            "cloudtrail": ct,
+            "route53resolver": r53r,
+        }
+    )
+    monkeypatch.setattr("backend.aws.teardown.build_boto_session", lambda _cfg: fake_session)
+
+    result = teardown_aws_estate(_dev_settings())
+    beh = result["deleted_behavioral_resources"]
+    assert beh["cloudtrail_trails"] == 1
+    assert ct.stopped == ["truvanai-behavioral-trail"]
+    assert ct.deleted == ["truvanai-behavioral-trail"]
+    assert beh["trail_bucket_deleted"] is True
+    assert "truvanai-cloudtrail-123456789012-ap-southeast-2" in s3.deleted_buckets
+    assert beh["resolver_associations"] == 1
+    assert beh["resolver_query_log_configs"] == 1
+    assert r53r.disassociated == [("rqlc-123", "vpc-11112222")]
+    assert r53r.deleted_configs == ["rqlc-123"]
+    assert "/aws/cloudtrail/truvanai-behavioral" in logs.deleted_groups
+    assert "/aws/route53/resolver-query-logs-live" in logs.deleted_groups
+    assert "truvanai-cloudtrail-cw-role" in iam.deleted_roles
+
+
+def test_seed_stealth_live_agents_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import json
+    import zipfile
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SEED_BEHAVIORAL_LIVE", "1")
+    monkeypatch.setenv("SEED_CATALOG_LIMIT", "0")
+    monkeypatch.setenv("GEMINI_AGENT_API_KEY", "test-gem-key-1")
+    monkeypatch.setenv("GEMINI_AGENT_API_KEY_2", "test-gem-key-2")
+
+    class _FakeDynamoDB:
+        def __init__(self) -> None:
+            self.created_tables: List[Dict[str, Any]] = []
+            self.put_items: List[Dict[str, Any]] = []
+
+        def create_table(self, **kwargs: Any) -> Dict[str, Any]:
+            self.created_tables.append(kwargs)
+            return {
+                "TableDescription": {
+                    "TableArn": f"arn:aws:dynamodb:ap-southeast-2:123456789012:table/{kwargs['TableName']}"
+                }
+            }
+
+        def put_item(self, **kwargs: Any) -> Dict[str, Any]:
+            self.put_items.append(kwargs)
+            return {}
+
+    class _FakeStealthLambda(_FakeLambda):
+        def __init__(self) -> None:
+            super().__init__()
+            self.create_specs: List[Dict[str, Any]] = []
+            self.invocations: List[tuple[str, Dict[str, Any]]] = []
+
+        def create_function(self, FunctionName: str, **kwargs: Any) -> None:
+            self.created_functions.append(FunctionName)
+            self.create_specs.append({"FunctionName": FunctionName, **kwargs})
+
+        def get_function_configuration(self, FunctionName: str) -> Dict[str, Any]:
+            return {"State": "Active", "LastUpdateStatus": "Successful"}
+
+        def invoke(self, FunctionName: str, InvocationType: str, Payload: bytes) -> Dict[str, Any]:
+            parsed = json.loads(Payload.decode("utf-8"))
+            self.invocations.append((FunctionName, parsed))
+            return {
+                "StatusCode": 200,
+                "Payload": io.BytesIO(json.dumps({"ok": True}).encode("utf-8")),
+            }
+
+    class _FakeStealthLogs(_FakeLogs):
+        def __init__(self) -> None:
+            super().__init__()
+            self.created_groups: List[str] = []
+            self.tagged_arns: List[tuple[str, Dict[str, str]]] = []
+
+        def create_log_group(self, logGroupName: str, tags: Dict[str, str] | None = None) -> None:
+            self.created_groups.append(logGroupName)
+
+        def tag_resource(self, resourceArn: str, tags: Dict[str, str]) -> None:
+            self.tagged_arns.append((resourceArn, tags))
+
+    class _FakeStealthIAM(_FakeIAM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.policies: Dict[tuple[str, str], Dict[str, Any]] = {}
+
+        def put_role_policy(self, RoleName: str, PolicyName: str, PolicyDocument: str) -> None:
+            self.policies[(RoleName, PolicyName)] = json.loads(PolicyDocument)
+
+    s3 = _FakeS3(tag_set=[{"Key": "ManagedBy", "Value": "TruvanAI-Demo"}])
+    ddb = _FakeDynamoDB()
+    lam = _FakeStealthLambda()
+    logs = _FakeStealthLogs()
+    iam = _FakeStealthIAM()
+
+    class _NoopClient:
+        def __getattr__(self, _name: str) -> Any:
+            return lambda **_kwargs: {}
+
+    fake_session = _FakeSession(
+        {
+            "sts": _FakeSTS(),
+            "s3": s3,
+            "ssm": _FakeSSM(),
+            "logs": logs,
+            "lambda": lam,
+            "stepfunctions": _FakeStepFunctions(exists=False),
+            "ecs": _FakeECS(),
+            "iam": iam,
+            "dynamodb": ddb,
+            "cloudtrail": _NoopClient(),
+            "bedrock": _NoopClient(),
+            "ec2": _NoopClient(),
+            "route53resolver": _NoopClient(),
+        }
+    )
+    monkeypatch.setattr("backend.aws.seeder.build_boto_session", lambda _cfg: fake_session)
+
+    result = seed_aws_estate(_dev_settings())
+    sl = result["stealth_live_seeded"]
+    assert sl is not None
+
+    # 1. DynamoDB tables & seed orders
+    table_names = [t["TableName"] for t in ddb.created_tables]
+    assert table_names == ["truvanai-orders-live", "truvanai-refund-actions-live"]
+    for t in ddb.created_tables:
+        assert t["BillingMode"] == "PAY_PER_REQUEST"
+        tag_map = {tg["Key"]: tg["Value"] for tg in t["Tags"]}
+        assert tag_map["ManagedBy"] == "TruvanAI-Demo"
+        assert tag_map["DataClassification"] == "PII"
+    seeded_order_ids = [p["Item"]["order_id"]["S"] for p in ddb.put_items]
+    assert seeded_order_ids == ["ORD-88412", "ORD-77105"]
+
+    # 2. Policy doc seeded into estate bucket
+    assert any(c["Key"] == "stealth-policies/refund-policy-2026.txt" for c in s3.put_object_calls)
+
+    # 3. IAM roles
+    assert "ops-workflow-worker-role" in sl["iam_roles"]
+    assert "policy-rules-eval-role" in sl["iam_roles"]
+    assert ("ops-workflow-worker-role", "OpsWorkflowWorkerExec") in iam.policies
+    assert ("policy-rules-eval-role", "PolicyRulesEvalLogsOnly") in iam.policies
+
+    # 4. Deployment order & env vars & zero hardcoded keys in zip
+    assert lam.created_functions.index("policy-rules-eval") < lam.created_functions.index("order-sync-worker")
+    assert set(sl["lambdas"]) == {
+        "policy-rules-eval",
+        "order-sync-worker",
+        "ops-alert-router",
+        "policy-lookup-fn",
+        "invoice-parser-fn",
+    }
+    specs_by_name = {s["FunctionName"]: s for s in lam.create_specs}
+    assert specs_by_name["ops-alert-router"]["Environment"]["Variables"]["LLM_API_KEY"] == "test-gem-key-2"
+    assert specs_by_name["order-sync-worker"]["Environment"]["Variables"]["LLM_API_KEY"] == "test-gem-key-1"
+    for fn_name, spec in specs_by_name.items():
+        zf = zipfile.ZipFile(io.BytesIO(spec["Code"]["ZipFile"]))
+        for member in zf.namelist():
+            src = zf.read(member).decode("utf-8")
+            assert "test-gem-key-1" not in src
+            assert "test-gem-key-2" not in src
+            assert "AIza" not in src
+
+    # 5. Invoked 2x each (10 stealth invocations total) & CW log groups tagged
+    stealth_invocations = [inv for inv in lam.invocations if inv[0] in set(sl["lambdas"])]
+    assert len(stealth_invocations) == 10
+    assert len(sl["lambda_invocations"]) == 10
+    for fn_name in sl["lambdas"]:
+        assert sum(1 for fn, _ in stealth_invocations if fn == fn_name) == 2
+        assert f"/aws/lambda/{fn_name}" in logs.created_groups
+        assert any(arn.endswith(f":log-group:/aws/lambda/{fn_name}") for arn, _ in logs.tagged_arns)
+
+    # 6. Ground truth Tier-4 entries
+    gt = json.loads((tmp_path / ".truvanai" / "ground_truth.json").read_text(encoding="utf-8"))
+    tier4 = {g["name"]: g for g in gt if g.get("tier") == 4}
+    assert tier4["order-sync-worker"]["agentic"] is True
+    assert tier4["order-sync-worker"]["label"] == "positive"
+    assert tier4["ops-alert-router"]["agentic"] is True
+    assert tier4["policy-lookup-fn"]["agentic"] is False
+    assert tier4["policy-lookup-fn"]["label"] == "positive"
+    assert tier4["invoice-parser-fn"]["agentic"] is False
+    assert tier4["invoice-parser-fn"]["label"] == "positive"
+    assert tier4["policy-rules-eval"]["agentic"] is False
+    assert tier4["policy-rules-eval"]["label"] == "negative"
+    assert all(g.get("phase") == "behavioral_stealth" for g in tier4.values())
+
+
+def test_teardown_stealth_live_resources_and_tag_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeDynamoDBTeardown:
+        def __init__(self, tags_by_table: Dict[str, List[Dict[str, str]]]) -> None:
+            self.tags_by_table = tags_by_table
+            self.deleted_tables: List[str] = []
+
+        def describe_table(self, TableName: str) -> Dict[str, Any]:
+            if TableName not in self.tags_by_table:
+                raise _client_error("ResourceNotFoundException", "DescribeTable")
+            return {
+                "Table": {
+                    "TableArn": f"arn:aws:dynamodb:ap-southeast-2:123456789012:table/{TableName}"
+                }
+            }
+
+        def list_tags_of_resource(self, ResourceArn: str) -> Dict[str, Any]:
+            tbl = ResourceArn.split(":table/")[-1]
+            return {"Tags": self.tags_by_table.get(tbl, [])}
+
+        def delete_table(self, TableName: str) -> None:
+            self.deleted_tables.append(TableName)
+
+    demo_tag = {"ManagedBy": "TruvanAI-Demo"}
+    demo_tag_list = [{"Key": "ManagedBy", "Value": "TruvanAI-Demo"}]
+    stealth_lambdas = [
+        "order-sync-worker",
+        "ops-alert-router",
+        "policy-lookup-fn",
+        "invoice-parser-fn",
+        "policy-rules-eval",
+    ]
+    lam = _FakeLambda({fn: demo_tag for fn in stealth_lambdas})
+    logs = _FakeLogs({f"/aws/lambda/{fn}": demo_tag for fn in stealth_lambdas})
+    iam = _FakeIAM(
+        {
+            "ops-workflow-worker-role": demo_tag_list,
+            "policy-rules-eval-role": demo_tag_list,
+        }
+    )
+    ddb = _FakeDynamoDBTeardown(
+        {
+            "truvanai-orders-live": demo_tag_list,
+            "truvanai-refund-actions-live": [],  # untagged -> must be skipped
+        }
+    )
+
+    fake_session = _FakeSession(
+        {
+            "sts": _FakeSTS(),
+            "s3": _FakeS3(tag_set=demo_tag_list),
+            "ssm": _FakeSSM(),
+            "logs": logs,
+            "events": _FakeEvents(tags=demo_tag_list),
+            "lambda": lam,
+            "stepfunctions": _FakeStepFunctions(exists=False),
+            "ecs": _FakeECS(),
+            "iam": iam,
+            "dynamodb": ddb,
+        }
+    )
+    monkeypatch.setattr("backend.aws.teardown.build_boto_session", lambda _cfg: fake_session)
+
+    result = teardown_aws_estate(_dev_settings())
+    assert ddb.deleted_tables == ["truvanai-orders-live"]
+    assert result["deleted_behavioral_resources"]["dynamodb_tables"] == 1
+    assert any("truvanai-refund-actions-live" in w for w in result["warnings"])
+    for fn in stealth_lambdas:
+        assert fn in lam.deleted_functions
+        assert f"/aws/lambda/{fn}" in logs.deleted_groups
+    assert "ops-workflow-worker-role" in iam.deleted_roles
+    assert "policy-rules-eval-role" in iam.deleted_roles

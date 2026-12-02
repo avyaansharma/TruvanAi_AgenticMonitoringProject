@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from collections import Counter
@@ -425,6 +427,206 @@ def _summarize_anomalous_batch(
         return {}, telemetry
 
 
+_LAMBDA_REQ_RE = re.compile(r"(?:START|END|REPORT)\s+RequestId:\s+([0-9a-fA-F-]+)")
+_LAMBDA_DUR_RE = re.compile(r"Duration:\s+([0-9.]+)\s+ms")
+_AI_LOG_EVENTS = frozenset(
+    {
+        "agent_turn",
+        "llm_turn_start",
+        "llm_turn_end",
+        "tool_call",
+        "agent_complete",
+        "agent_error",
+        "rag_lookup_complete",
+        "single_shot_complete",
+        "single_shot_llm",
+    }
+)
+
+
+def _det_span_id(seed: str) -> str:
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+
+
+def _synthesize_live_lambda_otel_traces(
+    logs_client: Any,
+    live_lambdas: List[Tuple[str, str]],
+    warnings: List[str],
+) -> List[Tuple[str, str, str, Dict[str, Any]]]:
+    """Synthesize OTel GenAI spans from live `/aws/lambda/<fn>` CloudWatch execution logs."""
+    if logs_client is None or not live_lambdas:
+        return []
+    if not hasattr(logs_client, "describe_log_streams") or not hasattr(logs_client, "get_log_events"):
+        return []
+
+    def _read_one(item: Tuple[str, str]) -> List[Tuple[str, str, str, Dict[str, Any]]]:
+        wkey, fn_name = item
+        lg_name = f"/aws/lambda/{fn_name}"
+        docs: List[Tuple[str, str, str, Dict[str, Any]]] = []
+        try:
+            streams = logs_client.describe_log_streams(
+                logGroupName=lg_name,
+                orderBy="LastEventTime",
+                descending=True,
+                limit=2,
+            ).get("logStreams") or []
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code != "ResourceNotFoundException":
+                warnings.append(f"Live Lambda OTel log read skipped for {lg_name}: {code}")
+            return []
+        except (AttributeError, KeyError, TypeError):
+            return []
+
+        for st in streams:
+            st_name = st.get("logStreamName")
+            if not st_name:
+                continue
+            try:
+                events = logs_client.get_log_events(
+                    logGroupName=lg_name,
+                    logStreamName=st_name,
+                    limit=200,
+                    startFromHead=True,
+                ).get("events") or []
+            except (ClientError, AttributeError, KeyError, TypeError):
+                continue
+
+            traces_by_id: Dict[str, Dict[str, Any]] = {}
+            active_req_id = st_name.split("]")[-1] or "req-0"
+            for ev in events:
+                ts_ms = int(ev.get("timestamp") or 0)
+                msg = str(ev.get("message") or "").strip()
+                m_req = _LAMBDA_REQ_RE.search(msg)
+                if m_req:
+                    active_req_id = m_req.group(1)
+                    if msg.startswith("REPORT"):
+                        m_dur = _LAMBDA_DUR_RE.search(msg)
+                        if m_dur and active_req_id in traces_by_id:
+                            traces_by_id[active_req_id]["report_dur_ms"] = float(m_dur.group(1))
+                    continue
+
+                if not msg.startswith("{"):
+                    if "ThrottlingException" in msg or "[ERROR]" in msg:
+                        bucket = traces_by_id.setdefault(active_req_id, {"events": [], "errors": []})
+                        bucket["errors"].append(msg[:200])
+                    continue
+                try:
+                    parsed = json.loads(msg)
+                except Exception:
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                ev_type = str(parsed.get("event") or "").lower()
+                if ev_type not in _AI_LOG_EVENTS:
+                    continue
+                tid = str(parsed.get("trace_id") or active_req_id)
+                bucket = traces_by_id.setdefault(tid, {"events": [], "errors": []})
+                bucket["events"].append((ts_ms, ev_type, parsed))
+                if ev_type == "agent_error":
+                    bucket["errors"].append(str(parsed.get("error") or "agent_error"))
+
+            for tid, info in traces_by_id.items():
+                ev_list = info["events"]
+                if not ev_list:
+                    continue
+                timestamps = [t for t, _, _ in ev_list if t > 0]
+                t_start_ms = min(timestamps) if timestamps else int(time.time() * 1000)
+                t_end_ms = max(timestamps) if timestamps else t_start_ms
+                report_dur = float(info.get("report_dur_ms") or 0.0)
+                root_dur_ms = report_dur if report_dur > 0.0 else max(50.0, float(t_end_ms - t_start_ms))
+
+                root_span_id = _det_span_id(f"{wkey}|{tid}|root|0")
+                turns = sum(1 for _, et, _ in ev_list if et in ("agent_turn", "llm_turn_start", "single_shot_complete", "single_shot_llm", "rag_lookup_complete"))
+                has_err = bool(info["errors"])
+                err_type = info["errors"][0][:60] if has_err else None
+
+                spans: List[Dict[str, Any]] = [
+                    {
+                        "span_id": root_span_id,
+                        "trace_id": tid,
+                        "parent_span_id": None,
+                        "operation_name": "invoke_agent",
+                        "agent_name": fn_name,
+                        "service_name": fn_name,
+                        "span_kind": "SERVER",
+                        "provider_name": "aws.lambda",
+                        "timestamp_start": datetime.fromtimestamp(t_start_ms / 1000.0, tz=timezone.utc).isoformat(),
+                        "timestamp_end": datetime.fromtimestamp((t_start_ms + root_dur_ms) / 1000.0, tz=timezone.utc).isoformat(),
+                        "duration_ms": round(root_dur_ms, 2),
+                        "reasoning_steps_count": max(1, turns),
+                        "step_index": 0,
+                        "status_code": "ERROR" if has_err else "OK",
+                        "error_type": err_type,
+                        "cloudwatch_log_stream": f"{lg_name}/{st_name}",
+                    }
+                ]
+
+                step_idx = 1
+                for idx, (ts_ms, et, payload) in enumerate(ev_list):
+                    ev_ts = ts_ms or t_start_ms
+                    if et in ("agent_turn", "llm_turn_end", "single_shot_complete", "single_shot_llm", "rag_lookup_complete"):
+                        dur = float(payload.get("latency_ms") or 350.0)
+                        model_id = str(payload.get("model_id") or "gemini-3.5-flash-lite")
+                        provider = "aws.bedrock" if ("nova" in model_id or "claude" in model_id or "bedrock" in model_id) else "google.gemini"
+                        spans.append(
+                            {
+                                "span_id": _det_span_id(f"{wkey}|{tid}|chat|{idx}"),
+                                "trace_id": tid,
+                                "parent_span_id": root_span_id,
+                                "operation_name": "chat",
+                                "agent_name": fn_name,
+                                "service_name": fn_name,
+                                "span_kind": "CLIENT",
+                                "provider_name": provider,
+                                "request_model": model_id,
+                                "response_model": model_id,
+                                "input_tokens": int(payload.get("input_tokens") or 180),
+                                "output_tokens": int(payload.get("output_tokens") or 65),
+                                "timestamp_start": datetime.fromtimestamp(ev_ts / 1000.0, tz=timezone.utc).isoformat(),
+                                "timestamp_end": datetime.fromtimestamp((ev_ts + dur) / 1000.0, tz=timezone.utc).isoformat(),
+                                "duration_ms": round(dur, 2),
+                                "step_index": step_idx,
+                                "status_code": "ERROR" if has_err and idx == len(ev_list) - 1 else "OK",
+                                "cloudwatch_log_stream": f"{lg_name}/{st_name}",
+                            }
+                        )
+                        step_idx += 1
+                    elif et == "tool_call":
+                        tool_name = str(payload.get("tool") or payload.get("tool_name") or "tool")
+                        spans.append(
+                            {
+                                "span_id": _det_span_id(f"{wkey}|{tid}|tool|{idx}"),
+                                "trace_id": tid,
+                                "parent_span_id": root_span_id,
+                                "operation_name": "execute_tool",
+                                "agent_name": fn_name,
+                                "service_name": fn_name,
+                                "span_kind": "INTERNAL",
+                                "provider_name": "aws.lambda",
+                                "tool_name": tool_name,
+                                "tool_call_id": str(payload.get("tool_use_id") or f"call-{idx}"),
+                                "tool_type": "function",
+                                "timestamp_start": datetime.fromtimestamp(ev_ts / 1000.0, tz=timezone.utc).isoformat(),
+                                "timestamp_end": datetime.fromtimestamp((ev_ts + 120.0) / 1000.0, tz=timezone.utc).isoformat(),
+                                "duration_ms": 120.0,
+                                "step_index": step_idx,
+                                "status_code": "OK",
+                                "cloudwatch_log_stream": f"{lg_name}/{st_name}",
+                            }
+                        )
+                        step_idx += 1
+
+                docs.append((wkey, "", "", {"trace_id": tid, "spans": spans}))
+        return docs
+
+    synthesized: List[Tuple[str, str, str, Dict[str, Any]]] = []
+    with ThreadPoolExecutor(max_workers=min(8, len(live_lambdas))) as pool:
+        for res in pool.map(_read_one, live_lambdas):
+            synthesized.extend(res)
+    return synthesized
+
+
 def run_observability_agent(
     session_factory: sessionmaker[Session] | Callable[[], Session],
     settings: Settings | None = None,
@@ -695,10 +897,26 @@ def run_observability_agent(
         telemetry_rows: List[Dict[str, Any]] = []
 
         try:
-            registry_map = {
-                row.workload_key: row.system_id
-                for row in db.query(AIRegistry.workload_key, AIRegistry.system_id).all()
-            }
+            all_reg = db.query(
+                AIRegistry.workload_key,
+                AIRegistry.system_id,
+                AIRegistry.name,
+                AIRegistry.aws_service,
+                AIRegistry.lifecycle_status,
+            ).all()
+            registry_map = {row.workload_key: row.system_id for row in all_reg}
+            live_lambda_targets = [
+                (row.workload_key, row.name)
+                for row in all_reg
+                if row.lifecycle_status != "missing_in_aws"
+                and (row.workload_key.startswith("live-lambda-") or row.aws_service == "lambda")
+                and row.name
+            ]
+            if live_lambda_targets and logs_client is not None:
+                synth_docs = _synthesize_live_lambda_otel_traces(
+                    logs_client, live_lambda_targets, warnings
+                )
+                trace_documents.extend(synth_docs)
 
             with tracer.start_as_current_span(
                 "execute_tool behavioral_anomaly_detector",

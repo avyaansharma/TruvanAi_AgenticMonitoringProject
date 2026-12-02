@@ -49,6 +49,8 @@ def _match_registry_row(
         f"live-lambda-{gt_slug}",
         f"live-ecs-{gt_slug}",
         f"live-sfn-{gt_slug}",
+        f"live-bedrock-{gt_slug}",
+        f"live-agentcore-{gt_slug}",
         f"shadow-iam-{gt_slug}",
         f"shadow-bedrock-caller-{gt_slug}",
         f"shadow-egress-{gt_slug}",

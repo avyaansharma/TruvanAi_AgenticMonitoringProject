@@ -39,6 +39,7 @@ import {
 } from "../components/ChartHelpers";
 import { EventBridgeFeed, type TestEventPreset } from "../components/EventBridgeFeed";
 import { DetectionQualityPanel } from "../components/DetectionQualityPanel";
+import { LiveAgentsCard } from "../components/LiveAgentsCard";
 import type {
   DetectionQualityResponse,
   GovernanceEvent,
@@ -369,6 +370,9 @@ export function OverviewPage({
           );
         })}
       </div>
+
+      {/* Live Agents Card (real-time & behavioral agents discovered across AWS) */}
+      <LiveAgentsCard systems={activeSystems} onInspectSystem={onInspectSystem} />
 
       {/* A3 Governance Readiness Strip (5 exact X/N controls) + A2 Manifest vs Wild Discovery Pill */}
       {gov && (

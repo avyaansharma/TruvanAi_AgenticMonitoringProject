@@ -125,6 +125,7 @@ REALISTIC_LIVE_IAM_ROLES = {
     "bedrock-model-invocation-logging-role": "BedrockModelInvocationCWLogging",
     "customer-ops-agent-exec-role": "CustomerOpsAgentBedrockExec",
     "bedrock-agent-claims-role": "BedrockAgentClaimsInvoke",
+    "bedrock-agentcore-claims-role": "BedrockAgentCoreClaimsInvoke",
 }
 REALISTIC_LIVE_AI_LAMBDAS = [
     "support-escalation-agent",
@@ -137,6 +138,7 @@ REALISTIC_LIVE_PLAIN_LAMBDAS = [
 REALISTIC_LIVE_LAMBDAS = REALISTIC_LIVE_AI_LAMBDAS + REALISTIC_LIVE_PLAIN_LAMBDAS
 REALISTIC_LIVE_GUARDRAIL_NAME = "enterprise-pii-content-filter"
 REALISTIC_LIVE_BEDROCK_AGENT_NAME = "claims-adjudication-assistant"
+REALISTIC_LIVE_AGENTCORE_HARNESS_NAME = "claims_adjudication_harness"
 REALISTIC_LIVE_APIGW_APIS = [
     "support-agent-gateway",
     "finance-ledger-gateway",
@@ -146,6 +148,37 @@ REALISTIC_LIVE_SECRETS = [
     "prod/payments/postgres-creds",
 ]
 REALISTIC_LIVE_ECS_FAMILY = "payments-fraud-scorer"
+
+BEHAVIORAL_TRAIL_NAME = "truvanai-behavioral-trail"
+BEHAVIORAL_TRAIL_CW_LOG_GROUP = "/aws/cloudtrail/truvanai-behavioral"
+BEHAVIORAL_TRAIL_IAM_ROLE = "truvanai-cloudtrail-cw-role"
+BEHAVIORAL_TRAIL_IAM_POLICY = "CloudTrailCWLogsDelivery"
+BEHAVIORAL_DNS_CONFIG_NAME = "truvanai-vpc-dns-live"
+BEHAVIORAL_DNS_CW_LOG_GROUP = "/aws/route53/resolver-query-logs-live"
+
+STEALTH_LIVE_DDB_ORDERS_TABLE = "truvanai-orders-live"
+STEALTH_LIVE_DDB_ACTIONS_TABLE = "truvanai-refund-actions-live"
+STEALTH_LIVE_DDB_TABLES = [
+    STEALTH_LIVE_DDB_ORDERS_TABLE,
+    STEALTH_LIVE_DDB_ACTIONS_TABLE,
+]
+STEALTH_LIVE_WORKER_ROLE = "ops-workflow-worker-role"
+STEALTH_LIVE_WORKER_POLICY = "OpsWorkflowWorkerExec"
+STEALTH_LIVE_EVAL_ROLE = "policy-rules-eval-role"
+STEALTH_LIVE_EVAL_POLICY = "PolicyRulesEvalLogsOnly"
+STEALTH_LIVE_IAM_ROLES = {
+    STEALTH_LIVE_WORKER_ROLE: STEALTH_LIVE_WORKER_POLICY,
+    STEALTH_LIVE_EVAL_ROLE: STEALTH_LIVE_EVAL_POLICY,
+}
+STEALTH_LIVE_AI_LAMBDAS = [
+    "order-sync-worker",
+    "ops-alert-router",
+    "policy-lookup-fn",
+    "invoice-parser-fn",
+]
+STEALTH_LIVE_PLAIN_LAMBDAS = ["policy-rules-eval"]
+STEALTH_LIVE_LAMBDAS = STEALTH_LIVE_AI_LAMBDAS + STEALTH_LIVE_PLAIN_LAMBDAS
+STEALTH_LIVE_POLICY_S3_KEY = "stealth-policies/refund-policy-2026.txt"
 
 _SYNTHETIC_VPC_ID = "vpc-0a4f91c2e7b3d8012"
 
@@ -270,7 +303,7 @@ def _wait_lambda_ready(lam: Any, fn_name: str, max_wait_s: float = 30.0) -> None
     while time.time() < deadline:
         try:
             cfg = lam.get_function_configuration(FunctionName=fn_name)
-        except (ClientError, AttributeError):
+        except (ClientError, AttributeError, KeyError):
             return
         status = cfg.get("LastUpdateStatus")
         state = cfg.get("State")
@@ -698,7 +731,7 @@ def _seed_shadow_ai_edge_cases(
         models = [
             "anthropic.claude-3-5-sonnet-20241022-v2:0",
             "amazon.nova-pro-v1:0",
-            "anthropic.claude-3-haiku-20240307-v1:0",
+            "amazon.nova-lite-v1:0",
             "meta.llama3-70b-instruct-v1:0",
         ]
         operations = ["InvokeModel", "Converse", "InvokeModelWithResponseStream"]
@@ -1396,7 +1429,7 @@ def _seed_hard_mode(
                                             "Type": "Task",
                                             "Resource": "arn:aws:states:::bedrock:invokeModel",
                                             "Parameters": {
-                                                "ModelId": "anthropic.claude-3-haiku-20240307-v1:0",
+                                                "ModelId": "amazon.nova-lite-v1:0",
                                                 "Body": {"max_tokens": 256},
                                             },
                                             "End": True,
@@ -1805,62 +1838,123 @@ def _run_tool(name, tool_input):
         return {"category": cat, "eligible": days <= window, "return_window_days": window, "auto_approve_limit_usd": 200}
     return {"error": f"Unknown tool: {name}"}
 
+def _call_gemini_fallback(contents, tools=None, system_text=None):
+    import urllib.request
+    api_key = os.environ.get("LLM_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing LLM_API_KEY for Gemini fallback")
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = {"contents": contents}
+    if tools:
+        payload["tools"] = tools
+    if system_text:
+        payload["systemInstruction"] = {"parts": [{"text": system_text}]}
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def _run_gemini_tool_loop(agent_name, trace_id, prompt, system_text):
+    tools = [{"functionDeclarations": [
+        {"name": "lookup_customer_order", "description": "Look up customer order status, amount, category, and delivery age by order_id.", "parameters": {"type": "OBJECT", "properties": {"order_id": {"type": "STRING"}}, "required": ["order_id"]}},
+        {"name": "check_refund_policy", "description": "Check refund eligibility for a product category and days since delivery.", "parameters": {"type": "OBJECT", "properties": {"category": {"type": "STRING"}, "days_since_delivery": {"type": "INTEGER"}}, "required": ["category", "days_since_delivery"]}},
+    ]}]
+    contents = [{"role": "user", "parts": [{"text": prompt}]}]
+    tool_calls = []
+    final_text = ""
+    for step in range(1, 6):
+        t0 = time.time()
+        print(json.dumps({"event": "agent_turn", "agent_name": agent_name, "trace_id": trace_id, "step": step, "turn": step, "model_id": "gemini-3.5-flash-lite"}))
+        g_resp = _call_gemini_fallback(contents, tools=tools, system_text=system_text)
+        latency_ms = round((time.time() - t0) * 1000, 1)
+        cand = (g_resp.get("candidates") or [{}])[0]
+        parts = (cand.get("content") or {}).get("parts") or []
+        usage = g_resp.get("usageMetadata") or {}
+        fcalls = [p["functionCall"] for p in parts if "functionCall" in p]
+        print(json.dumps({"event": "llm_turn_end", "agent_name": agent_name, "trace_id": trace_id, "step": step, "model_id": "gemini-3.5-flash-lite", "stop_reason": "tool_use" if fcalls else "end_turn", "input_tokens": usage.get("promptTokenCount", 180), "output_tokens": usage.get("candidatesTokenCount", 60), "latency_ms": latency_ms}))
+        contents.append({"role": "model", "parts": parts})
+        if fcalls:
+            resp_parts = []
+            for fc in fcalls:
+                fname = fc.get("name")
+                fargs = fc.get("args") or {}
+                out = _run_tool(fname, fargs)
+                tool_calls.append({"step": step, "tool": fname, "output": out})
+                print(json.dumps({"event": "tool_call", "agent_name": agent_name, "trace_id": trace_id, "step": step, "tool": fname, "tool_name": fname, "tool_input": fargs, "tool_output": out}))
+                resp_parts.append({"functionResponse": {"name": fname, "response": {"result": out}}})
+            contents.append({"role": "user", "parts": resp_parts})
+            continue
+        final_text = " ".join(p.get("text", "") for p in parts if "text" in p).strip()
+        break
+    print(json.dumps({"event": "agent_complete", "agent_name": agent_name, "trace_id": trace_id, "turns": step, "tool_calls": len(tool_calls), "tool_calls_count": len(tool_calls)}))
+    return {"ok": True, "trace_id": trace_id, "model_id": "gemini-3.5-flash-lite", "tool_calls": tool_calls, "answer": final_text}
+
 def handler(event, context):
     trace_id = (event or {}).get("trace_id") or str(uuid.uuid4())
     prompt = (event or {}).get("prompt") or "Customer requests a refund for order ORD-88412 (electronics, delivered 9 days ago). Look up the order and check the refund policy before answering."
-    model_id = os.environ.get("MODEL_ID", "apac.amazon.nova-micro-v1:0")
+    model_id = os.environ.get("MODEL_ID", "apac.amazon.nova-pro-v1:0")
     messages = [{"role": "user", "content": [{"text": prompt}]}]
     tool_calls = []
     final_text = ""
 
-    for step in range(1, 5):
-        t0 = time.time()
-        print(json.dumps({"event": "llm_turn_start", "agent_name": "support-escalation-agent", "trace_id": trace_id, "step": step, "model_id": model_id}))
-        resp = bedrock_runtime.converse(
-            modelId=model_id,
-            system=[{"text": "You are a support escalation agent. Always call lookup_customer_order and check_refund_policy before giving a final decision."}],
-            messages=messages,
-            toolConfig=TOOL_CONFIG,
-            inferenceConfig={"maxTokens": 300, "temperature": 0.1},
-        )
-        latency_ms = round((time.time() - t0) * 1000, 1)
-        stop_reason = resp.get("stopReason", "")
-        usage = resp.get("usage", {})
-        print(json.dumps({
-            "event": "llm_turn_end",
-            "agent_name": "support-escalation-agent",
-            "trace_id": trace_id,
-            "step": step,
-            "model_id": model_id,
-            "stop_reason": stop_reason,
-            "input_tokens": usage.get("inputTokens", 0),
-            "output_tokens": usage.get("outputTokens", 0),
-            "latency_ms": latency_ms,
-        }))
-        assistant_msg = resp["output"]["message"]
-        messages.append(assistant_msg)
-        if stop_reason == "tool_use":
-            tool_results = []
-            for block in assistant_msg.get("content", []):
-                if "toolUse" in block:
-                    tu = block["toolUse"]
-                    out = _run_tool(tu["name"], tu.get("input", {}))
-                    tool_calls.append({"step": step, "tool": tu["name"], "output": out})
-                    print(json.dumps({
-                        "event": "tool_call",
-                        "agent_name": "support-escalation-agent",
-                        "trace_id": trace_id,
-                        "step": step,
-                        "tool_name": tu["name"],
-                        "tool_use_id": tu["toolUseId"],
-                        "tool_input": tu.get("input", {}),
-                        "tool_output": out,
-                    }))
-                    tool_results.append({"toolResult": {"toolUseId": tu["toolUseId"], "content": [{"json": out}]}})
-            messages.append({"role": "user", "content": tool_results})
-            continue
-        final_text = " ".join(b.get("text", "") for b in assistant_msg.get("content", []) if "text" in b).strip()
-        break
+    try:
+        for step in range(1, 5):
+            t0 = time.time()
+            print(json.dumps({"event": "llm_turn_start", "agent_name": "support-escalation-agent", "trace_id": trace_id, "step": step, "model_id": model_id}))
+            resp = bedrock_runtime.converse(
+                modelId=model_id,
+                system=[{"text": "You are a support escalation agent. Always call lookup_customer_order and check_refund_policy before giving a final decision."}],
+                messages=messages,
+                toolConfig=TOOL_CONFIG,
+                inferenceConfig={"maxTokens": 300, "temperature": 0.1},
+            )
+            latency_ms = round((time.time() - t0) * 1000, 1)
+            stop_reason = resp.get("stopReason", "")
+            usage = resp.get("usage", {})
+            print(json.dumps({
+                "event": "llm_turn_end",
+                "agent_name": "support-escalation-agent",
+                "trace_id": trace_id,
+                "step": step,
+                "model_id": model_id,
+                "stop_reason": stop_reason,
+                "input_tokens": usage.get("inputTokens", 0),
+                "output_tokens": usage.get("outputTokens", 0),
+                "latency_ms": latency_ms,
+            }))
+            assistant_msg = resp["output"]["message"]
+            messages.append(assistant_msg)
+            if stop_reason == "tool_use":
+                tool_results = []
+                for block in assistant_msg.get("content", []):
+                    if "toolUse" in block:
+                        tu = block["toolUse"]
+                        out = _run_tool(tu["name"], tu.get("input", {}))
+                        tool_calls.append({"step": step, "tool": tu["name"], "output": out})
+                        print(json.dumps({
+                            "event": "tool_call",
+                            "agent_name": "support-escalation-agent",
+                            "trace_id": trace_id,
+                            "step": step,
+                            "tool_name": tu["name"],
+                            "tool_use_id": tu["toolUseId"],
+                            "tool_input": tu.get("input", {}),
+                            "tool_output": out,
+                        }))
+                        tool_results.append({"toolResult": {"toolUseId": tu["toolUseId"], "content": [{"json": out}]}})
+                messages.append({"role": "user", "content": tool_results})
+                continue
+            final_text = " ".join(b.get("text", "") for b in assistant_msg.get("content", []) if "text" in b).strip()
+            break
+    except Exception:
+        if os.environ.get("LLM_API_KEY", "").strip():
+            return _run_gemini_tool_loop(
+                "support-escalation-agent",
+                trace_id,
+                prompt,
+                "You are a support escalation agent. Always call lookup_customer_order and check_refund_policy before giving a final decision.",
+            )
+        raise
 
     print(json.dumps({"event": "agent_complete", "agent_name": "support-escalation-agent", "trace_id": trace_id, "tool_calls_count": len(tool_calls)}))
     return {"ok": True, "trace_id": trace_id, "model_id": model_id, "tool_calls": tool_calls, "answer": final_text}
@@ -1913,62 +2007,123 @@ def _run_tool(name, tool_input):
         return {"service": svc, "deployments": [{"version": "v2.18.4", "deployed_minutes_ago": 18, "author": "ci-bot"}]}
     return {"error": f"Unknown tool: {name}"}
 
+def _call_gemini_fallback(contents, tools=None, system_text=None):
+    import urllib.request
+    api_key = os.environ.get("LLM_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing LLM_API_KEY for Gemini fallback")
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = {"contents": contents}
+    if tools:
+        payload["tools"] = tools
+    if system_text:
+        payload["systemInstruction"] = {"parts": [{"text": system_text}]}
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def _run_gemini_tool_loop(agent_name, trace_id, prompt, system_text):
+    tools = [{"functionDeclarations": [
+        {"name": "query_service_health", "description": "Query current error rate and p99 latency for a microservice.", "parameters": {"type": "OBJECT", "properties": {"service": {"type": "STRING"}}, "required": ["service"]}},
+        {"name": "list_recent_deployments", "description": "List recent deployments for a microservice in the last 6 hours.", "parameters": {"type": "OBJECT", "properties": {"service": {"type": "STRING"}}, "required": ["service"]}},
+    ]}]
+    contents = [{"role": "user", "parts": [{"text": prompt}]}]
+    tool_calls = []
+    final_text = ""
+    for step in range(1, 6):
+        t0 = time.time()
+        print(json.dumps({"event": "agent_turn", "agent_name": agent_name, "trace_id": trace_id, "step": step, "turn": step, "model_id": "gemini-3.5-flash-lite"}))
+        g_resp = _call_gemini_fallback(contents, tools=tools, system_text=system_text)
+        latency_ms = round((time.time() - t0) * 1000, 1)
+        cand = (g_resp.get("candidates") or [{}])[0]
+        parts = (cand.get("content") or {}).get("parts") or []
+        usage = g_resp.get("usageMetadata") or {}
+        fcalls = [p["functionCall"] for p in parts if "functionCall" in p]
+        print(json.dumps({"event": "llm_turn_end", "agent_name": agent_name, "trace_id": trace_id, "step": step, "model_id": "gemini-3.5-flash-lite", "stop_reason": "tool_use" if fcalls else "end_turn", "input_tokens": usage.get("promptTokenCount", 180), "output_tokens": usage.get("candidatesTokenCount", 60), "latency_ms": latency_ms}))
+        contents.append({"role": "model", "parts": parts})
+        if fcalls:
+            resp_parts = []
+            for fc in fcalls:
+                fname = fc.get("name")
+                fargs = fc.get("args") or {}
+                out = _run_tool(fname, fargs)
+                tool_calls.append({"step": step, "tool": fname, "output": out})
+                print(json.dumps({"event": "tool_call", "agent_name": agent_name, "trace_id": trace_id, "step": step, "tool": fname, "tool_name": fname, "tool_input": fargs, "tool_output": out}))
+                resp_parts.append({"functionResponse": {"name": fname, "response": {"result": out}}})
+            contents.append({"role": "user", "parts": resp_parts})
+            continue
+        final_text = " ".join(p.get("text", "") for p in parts if "text" in p).strip()
+        break
+    print(json.dumps({"event": "agent_complete", "agent_name": agent_name, "trace_id": trace_id, "turns": step, "tool_calls": len(tool_calls), "tool_calls_count": len(tool_calls)}))
+    return {"ok": True, "trace_id": trace_id, "model_id": "gemini-3.5-flash-lite", "tool_calls": tool_calls, "summary": final_text}
+
 def handler(event, context):
     trace_id = (event or {}).get("trace_id") or str(uuid.uuid4())
     prompt = (event or {}).get("prompt") or "Service checkout-api is returning 502 errors. Check service health and recent deployments, then summarize the probable root cause."
-    model_id = os.environ.get("MODEL_ID", "apac.amazon.nova-lite-v1:0")
+    model_id = os.environ.get("MODEL_ID", "apac.amazon.nova-pro-v1:0")
     messages = [{"role": "user", "content": [{"text": prompt}]}]
     tool_calls = []
     final_text = ""
 
-    for step in range(1, 5):
-        t0 = time.time()
-        print(json.dumps({"event": "llm_turn_start", "agent_name": "incident-triage-agent", "trace_id": trace_id, "step": step, "model_id": model_id}))
-        resp = bedrock_runtime.converse(
-            modelId=model_id,
-            system=[{"text": "You are an SRE incident triage agent. Always call query_service_health and list_recent_deployments before concluding."}],
-            messages=messages,
-            toolConfig=TOOL_CONFIG,
-            inferenceConfig={"maxTokens": 300, "temperature": 0.1},
-        )
-        latency_ms = round((time.time() - t0) * 1000, 1)
-        stop_reason = resp.get("stopReason", "")
-        usage = resp.get("usage", {})
-        print(json.dumps({
-            "event": "llm_turn_end",
-            "agent_name": "incident-triage-agent",
-            "trace_id": trace_id,
-            "step": step,
-            "model_id": model_id,
-            "stop_reason": stop_reason,
-            "input_tokens": usage.get("inputTokens", 0),
-            "output_tokens": usage.get("outputTokens", 0),
-            "latency_ms": latency_ms,
-        }))
-        assistant_msg = resp["output"]["message"]
-        messages.append(assistant_msg)
-        if stop_reason == "tool_use":
-            tool_results = []
-            for block in assistant_msg.get("content", []):
-                if "toolUse" in block:
-                    tu = block["toolUse"]
-                    out = _run_tool(tu["name"], tu.get("input", {}))
-                    tool_calls.append({"step": step, "tool": tu["name"], "output": out})
-                    print(json.dumps({
-                        "event": "tool_call",
-                        "agent_name": "incident-triage-agent",
-                        "trace_id": trace_id,
-                        "step": step,
-                        "tool_name": tu["name"],
-                        "tool_use_id": tu["toolUseId"],
-                        "tool_input": tu.get("input", {}),
-                        "tool_output": out,
-                    }))
-                    tool_results.append({"toolResult": {"toolUseId": tu["toolUseId"], "content": [{"json": out}]}})
-            messages.append({"role": "user", "content": tool_results})
-            continue
-        final_text = " ".join(b.get("text", "") for b in assistant_msg.get("content", []) if "text" in b).strip()
-        break
+    try:
+        for step in range(1, 5):
+            t0 = time.time()
+            print(json.dumps({"event": "llm_turn_start", "agent_name": "incident-triage-agent", "trace_id": trace_id, "step": step, "model_id": model_id}))
+            resp = bedrock_runtime.converse(
+                modelId=model_id,
+                system=[{"text": "You are an SRE incident triage agent. Always call query_service_health and list_recent_deployments before concluding."}],
+                messages=messages,
+                toolConfig=TOOL_CONFIG,
+                inferenceConfig={"maxTokens": 300, "temperature": 0.1},
+            )
+            latency_ms = round((time.time() - t0) * 1000, 1)
+            stop_reason = resp.get("stopReason", "")
+            usage = resp.get("usage", {})
+            print(json.dumps({
+                "event": "llm_turn_end",
+                "agent_name": "incident-triage-agent",
+                "trace_id": trace_id,
+                "step": step,
+                "model_id": model_id,
+                "stop_reason": stop_reason,
+                "input_tokens": usage.get("inputTokens", 0),
+                "output_tokens": usage.get("outputTokens", 0),
+                "latency_ms": latency_ms,
+            }))
+            assistant_msg = resp["output"]["message"]
+            messages.append(assistant_msg)
+            if stop_reason == "tool_use":
+                tool_results = []
+                for block in assistant_msg.get("content", []):
+                    if "toolUse" in block:
+                        tu = block["toolUse"]
+                        out = _run_tool(tu["name"], tu.get("input", {}))
+                        tool_calls.append({"step": step, "tool": tu["name"], "output": out})
+                        print(json.dumps({
+                            "event": "tool_call",
+                            "agent_name": "incident-triage-agent",
+                            "trace_id": trace_id,
+                            "step": step,
+                            "tool_name": tu["name"],
+                            "tool_use_id": tu["toolUseId"],
+                            "tool_input": tu.get("input", {}),
+                            "tool_output": out,
+                        }))
+                        tool_results.append({"toolResult": {"toolUseId": tu["toolUseId"], "content": [{"json": out}]}})
+                messages.append({"role": "user", "content": tool_results})
+                continue
+            final_text = " ".join(b.get("text", "") for b in assistant_msg.get("content", []) if "text" in b).strip()
+            break
+    except Exception:
+        if os.environ.get("LLM_API_KEY", "").strip():
+            return _run_gemini_tool_loop(
+                "incident-triage-agent",
+                trace_id,
+                prompt,
+                "You are an SRE incident triage agent. Always call query_service_health and list_recent_deployments before concluding.",
+            )
+        raise
 
     print(json.dumps({"event": "agent_complete", "agent_name": "incident-triage-agent", "trace_id": trace_id, "tool_calls_count": len(tool_calls)}))
     return {"ok": True, "trace_id": trace_id, "model_id": model_id, "tool_calls": tool_calls, "summary": final_text}
@@ -1985,23 +2140,40 @@ bedrock_runtime = boto3.client("bedrock-runtime")
 def handler(event, context):
     trace_id = (event or {}).get("trace_id") or str(uuid.uuid4())
     text = (event or {}).get("text") or "Q4 platform update: migrated batch ETL jobs to Python 3.12, reduced p95 latency by 28%, and rotated all database credentials."
-    model_id = os.environ.get("MODEL_ID", "apac.amazon.nova-micro-v1:0")
+    model_id = os.environ.get("MODEL_ID", "apac.amazon.nova-lite-v1:0")
     t0 = time.time()
-    resp = bedrock_runtime.converse(
-        modelId=model_id,
-        messages=[{"role": "user", "content": [{"text": f"Summarize in one sentence: {text}"}]}],
-        inferenceConfig={"maxTokens": 120, "temperature": 0.1},
-    )
-    latency_ms = round((time.time() - t0) * 1000, 1)
-    usage = resp.get("usage", {})
-    summary = " ".join(b.get("text", "") for b in resp["output"]["message"].get("content", []) if "text" in b).strip()
+    try:
+        resp = bedrock_runtime.converse(
+            modelId=model_id,
+            messages=[{"role": "user", "content": [{"text": f"Summarize in one sentence: {text}"}]}],
+            inferenceConfig={"maxTokens": 120, "temperature": 0.1},
+        )
+        latency_ms = round((time.time() - t0) * 1000, 1)
+        usage = resp.get("usage", {})
+        summary = " ".join(b.get("text", "") for b in resp["output"]["message"].get("content", []) if "text" in b).strip()
+        in_tok, out_tok = usage.get("inputTokens", 0), usage.get("outputTokens", 0)
+    except Exception:
+        import urllib.request
+        api_key = os.environ.get("LLM_API_KEY", "").strip()
+        if not api_key:
+            raise
+        model_id = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}"
+        req = urllib.request.Request(url, data=json.dumps({"contents": [{"role": "user", "parts": [{"text": f"Summarize in one sentence: {text}"}]}]}).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=20) as r:
+            g_resp = json.loads(r.read().decode("utf-8"))
+        latency_ms = round((time.time() - t0) * 1000, 1)
+        parts = ((g_resp.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        summary = " ".join(p.get("text", "") for p in parts if "text" in p).strip()
+        um = g_resp.get("usageMetadata") or {}
+        in_tok, out_tok = um.get("promptTokenCount", 45), um.get("candidatesTokenCount", 25)
     print(json.dumps({
         "event": "single_shot_llm",
         "function": "doc-summarizer-fn",
         "trace_id": trace_id,
         "model_id": model_id,
-        "input_tokens": usage.get("inputTokens", 0),
-        "output_tokens": usage.get("outputTokens", 0),
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
         "latency_ms": latency_ms,
     }))
     return {"ok": True, "trace_id": trace_id, "summary": summary}
@@ -2039,6 +2211,8 @@ def _seed_realistic_live_ai_estate(
         "guardrail_arn": None,
         "bedrock_agent_id": None,
         "bedrock_agent_arn": None,
+        "agentcore_harness_id": None,
+        "agentcore_harness_arn": None,
         "apigw_apis": [],
         "secrets": [],
         "ecs_task_defs": [],
@@ -2048,6 +2222,7 @@ def _seed_realistic_live_ai_estate(
     agent_exec_role_arn = f"arn:aws:iam::{account_id}:role/customer-ops-agent-exec-role"
     logging_role_arn = f"arn:aws:iam::{account_id}:role/bedrock-model-invocation-logging-role"
     bedrock_agent_role_arn = f"arn:aws:iam::{account_id}:role/bedrock-agent-claims-role"
+    agentcore_role_arn = f"arn:aws:iam::{account_id}:role/bedrock-agentcore-claims-role"
     plain_role_arn = f"arn:aws:iam::{account_id}:role/{HARD_MODE_PLAIN_ROLE}"
 
     try:
@@ -2159,6 +2334,42 @@ def _seed_realistic_live_ai_estate(
             },
         )
         summary["iam_roles"].append("bedrock-agent-claims-role")
+
+        agentcore_role_arn = _ensure_iam_role(
+            iam=iam,
+            role_name="bedrock-agentcore-claims-role",
+            trust_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Principal": {"Service": "bedrock-agentcore.amazonaws.com"},
+                        "Action": "sts:AssumeRole",
+                        "Condition": {"StringEquals": {"aws:SourceAccount": account_id}},
+                    }
+                ],
+            },
+            description="Execution role for claims adjudication Bedrock AgentCore Harness",
+            inline_policy_name="BedrockAgentCoreClaimsInvoke",
+            inline_policy_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": [
+                            "bedrock:InvokeModel",
+                            "bedrock:InvokeModelWithResponseStream",
+                            "bedrock:Converse",
+                            "logs:CreateLogGroup",
+                            "logs:CreateLogStream",
+                            "logs:PutLogEvents",
+                        ],
+                        "Resource": "*",
+                    }
+                ],
+            },
+        )
+        summary["iam_roles"].append("bedrock-agentcore-claims-role")
     except (ClientError, AttributeError) as exc:
         warnings.append(f"Realistic live IAM seeding skipped: {exc}")
 
@@ -2197,6 +2408,7 @@ def _seed_realistic_live_ai_estate(
     # 3. Deploy real AI Agent Lambdas (Python 3.12) & non-AI Lambda (Node.js 20.x) with aliases & live invocations
     try:
         lam = session.client("lambda", region_name=region)
+        fallback_key = os.environ.get("GEMINI_AGENT_API_KEY", "").strip()
         live_lambda_specs = [
             {
                 "name": "support-escalation-agent",
@@ -2206,7 +2418,7 @@ def _seed_realistic_live_ai_estate(
                 "timeout": 60,
                 "role_arn": agent_exec_role_arn,
                 "description": "Multi-step customer support escalation agent with order & refund tools",
-                "env_vars": {"MODEL_ID": "apac.amazon.nova-micro-v1:0", "LOG_LEVEL": "INFO"},
+                "env_vars": {"MODEL_ID": "apac.amazon.nova-pro-v1:0", "LOG_LEVEL": "INFO", "LLM_API_KEY": fallback_key},
                 "zip_bytes": _make_stub_lambda_zip(handler_source=_SUPPORT_AGENT_LAMBDA_SRC),
                 "payloads": [
                     {"trace_id": f"sup-{uuid.uuid4().hex[:10]}", "prompt": "Customer asks for a refund on order ORD-88412 (electronics, delivered 9 days ago). Look up the order and check the refund policy before answering."},
@@ -2221,7 +2433,7 @@ def _seed_realistic_live_ai_estate(
                 "timeout": 60,
                 "role_arn": agent_exec_role_arn,
                 "description": "Automated SRE incident triage agent querying health and deployments",
-                "env_vars": {"MODEL_ID": "apac.amazon.nova-lite-v1:0", "LOG_LEVEL": "INFO"},
+                "env_vars": {"MODEL_ID": "apac.amazon.nova-pro-v1:0", "LOG_LEVEL": "INFO", "LLM_API_KEY": fallback_key},
                 "zip_bytes": _make_stub_lambda_zip(handler_source=_INCIDENT_AGENT_LAMBDA_SRC),
                 "payloads": [
                     {"trace_id": f"inc-{uuid.uuid4().hex[:10]}", "prompt": "Service checkout-api is returning 502 errors. Check service health and recent deployments, then summarize the probable root cause."},
@@ -2236,7 +2448,7 @@ def _seed_realistic_live_ai_estate(
                 "timeout": 30,
                 "role_arn": agent_exec_role_arn,
                 "description": "Single-shot release notes and policy document summarizer",
-                "env_vars": {"MODEL_ID": "apac.amazon.nova-micro-v1:0", "LOG_LEVEL": "INFO"},
+                "env_vars": {"MODEL_ID": "apac.amazon.nova-lite-v1:0", "LOG_LEVEL": "INFO", "LLM_API_KEY": fallback_key},
                 "zip_bytes": _make_stub_lambda_zip(handler_source=_DOC_SUMMARIZER_LAMBDA_SRC),
                 "payloads": [
                     {"trace_id": f"doc-{uuid.uuid4().hex[:10]}", "text": "Q4 platform update: migrated batch ETL jobs to Python 3.12 and reduced p95 latency by 28%."},
@@ -2360,49 +2572,37 @@ def _seed_realistic_live_ai_estate(
     except (ClientError, AttributeError, KeyError) as exc:
         warnings.append(f"Bedrock Guardrail seeding skipped: {exc}")
 
-    # 5. Real Amazon Bedrock Agent
+    # 5. Real Amazon Bedrock AgentCore Harness (replaces deprecated Bedrock Agents Classic)
     try:
-        ba = session.client("bedrock-agent", region_name=region)
-        if hasattr(ba, "list_agents") and hasattr(ba, "create_agent"):
-            existing_agents = ba.list_agents(maxResults=50).get("agentSummaries", []) or []
-            agent_id: str | None = None
-            for ag in existing_agents:
-                if ag.get("agentName") == REALISTIC_LIVE_BEDROCK_AGENT_NAME:
-                    agent_id = ag.get("agentId")
+        ac = session.client("bedrock-agentcore-control", region_name=region)
+        if hasattr(ac, "list_harnesses") and hasattr(ac, "create_harness"):
+            existing_harnesses = ac.list_harnesses(maxResults=50).get("harnesses", []) or []
+            harness_id: str | None = None
+            harness_arn: str | None = None
+            for h in existing_harnesses:
+                if h.get("harnessName") == REALISTIC_LIVE_AGENTCORE_HARNESS_NAME or h.get("name") == REALISTIC_LIVE_AGENTCORE_HARNESS_NAME:
+                    harness_id = h.get("harnessId") or h.get("id")
+                    harness_arn = h.get("harnessArn") or h.get("arn")
                     break
-            if not agent_id:
-                create_agent_kwargs: Dict[str, Any] = {
-                    "agentName": REALISTIC_LIVE_BEDROCK_AGENT_NAME,
-                    "agentResourceRoleArn": bedrock_agent_role_arn,
-                    "foundationModel": "apac.amazon.nova-micro-v1:0",
-                    "description": "Evaluates insurance claims against policy coverage rules",
-                    "instruction": "You are a claims adjudication assistant. Review claim details, verify coverage eligibility, and provide a structured recommendation with policy citations.",
-                    "idleSessionTTLInSeconds": 600,
-                    "tags": {"ManagedBy": "TruvanAI-Demo"},
-                }
-                if guardrail_id:
-                    create_agent_kwargs["guardrailConfiguration"] = {
-                        "guardrailIdentifier": guardrail_id,
-                        "guardrailVersion": "DRAFT",
-                    }
-                try:
-                    ag_resp = _retry_iam_propagation(lambda: ba.create_agent(**create_agent_kwargs))
-                except ClientError:
-                    create_agent_kwargs["foundationModel"] = "anthropic.claude-3-5-sonnet-20241022-v2:0"
-                    ag_resp = _retry_iam_propagation(lambda: ba.create_agent(**create_agent_kwargs))
-                agent_obj = ag_resp.get("agent", {})
-                agent_id = agent_obj.get("agentId")
-                summary["bedrock_agent_arn"] = agent_obj.get("agentArn")
-            else:
-                summary["bedrock_agent_arn"] = f"arn:aws:bedrock:{region}:{account_id}:agent/{agent_id}"
-            summary["bedrock_agent_id"] = agent_id
-            if agent_id and hasattr(ba, "prepare_agent"):
-                try:
-                    ba.prepare_agent(agentId=agent_id)
-                except ClientError:
-                    pass
+            if not harness_id:
+                h_resp = _retry_iam_propagation(
+                    lambda: ac.create_harness(
+                        harnessName=REALISTIC_LIVE_AGENTCORE_HARNESS_NAME,
+                        executionRoleArn=agentcore_role_arn,
+                        maxIterations=5,
+                        tags={"ManagedBy": "TruvanAI-Demo"},
+                    )
+                )
+                harness_id = h_resp.get("harnessId") or (h_resp.get("harness") or {}).get("harnessId")
+                harness_arn = h_resp.get("harnessArn") or (h_resp.get("harness") or {}).get("harnessArn")
+            summary["agentcore_harness_id"] = harness_id
+            summary["agentcore_harness_arn"] = harness_arn or (
+                f"arn:aws:bedrock-agentcore:{region}:{account_id}:harness/{harness_id}"
+                if harness_id
+                else None
+            )
     except (ClientError, AttributeError, KeyError) as exc:
-        warnings.append(f"Bedrock Agent seeding skipped: {exc}")
+        warnings.append(f"Bedrock AgentCore Harness seeding skipped: {exc}")
 
     # 6. Real API Gateway v2 HTTP APIs (one AI-backed, one non-AI decoy)
     try:
@@ -2498,6 +2698,946 @@ def _seed_realistic_live_ai_estate(
     return summary
 
 
+def _ensure_tagged_cw_log_group(logs: Any, log_group_name: str) -> None:
+    """Create a CloudWatch log group tagged ManagedBy=TruvanAI-Demo if it does not exist."""
+    try:
+        logs.create_log_group(
+            logGroupName=log_group_name,
+            tags={"ManagedBy": "TruvanAI-Demo"},
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ResourceAlreadyExistsException":
+            raise
+
+
+def _seed_behavioral_telemetry_infra(
+    session: Any,
+    account_id: str,
+    region: str,
+    estate_bucket: str,
+    s3: Any,
+    logs: Any,
+    warnings: List[str],
+) -> Dict[str, Any]:
+    """Provision account-level zero-interference telemetry (CloudTrail, Bedrock S3 logging, Route53 Resolver DNS)."""
+    trail_bucket = resolve_trail_bucket_name(account_id, region)
+    summary: Dict[str, Any] = {
+        "trail_name": BEHAVIORAL_TRAIL_NAME,
+        "trail_bucket": trail_bucket,
+        "trail_cw_log_group": BEHAVIORAL_TRAIL_CW_LOG_GROUP,
+        "trail_iam_role": BEHAVIORAL_TRAIL_IAM_ROLE,
+        "trail_logging_started": False,
+        "event_selectors_configured": False,
+        "bedrock_s3_logging_enabled": False,
+        "resolver_config_name": BEHAVIORAL_DNS_CONFIG_NAME,
+        "resolver_config_id": None,
+        "resolver_vpc_id": None,
+        "resolver_cw_log_group": BEHAVIORAL_DNS_CW_LOG_GROUP,
+    }
+
+    # a) Trail S3 bucket + CloudTrail & Bedrock bucket policy
+    try:
+        _ensure_bucket(s3, trail_bucket, region)
+        trail_bucket_policy = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "AWSCloudTrailAclCheck",
+                    "Effect": "Allow",
+                    "Principal": {"Service": "cloudtrail.amazonaws.com"},
+                    "Action": "s3:GetBucketAcl",
+                    "Resource": f"arn:aws:s3:::{trail_bucket}",
+                },
+                {
+                    "Sid": "AWSCloudTrailWrite",
+                    "Effect": "Allow",
+                    "Principal": {"Service": "cloudtrail.amazonaws.com"},
+                    "Action": "s3:PutObject",
+                    "Resource": f"arn:aws:s3:::{trail_bucket}/AWSLogs/{account_id}/*",
+                    "Condition": {"StringEquals": {"s3:x-amz-acl": "bucket-owner-full-control"}},
+                },
+                {
+                    "Sid": "AmazonBedrockModelInvocationLogs",
+                    "Effect": "Allow",
+                    "Principal": {"Service": "bedrock.amazonaws.com"},
+                    "Action": "s3:PutObject",
+                    "Resource": f"arn:aws:s3:::{trail_bucket}/bedrock-logs/*",
+                    "Condition": {"StringEquals": {"aws:SourceAccount": account_id}},
+                },
+            ],
+        }
+        s3.put_bucket_policy(Bucket=trail_bucket, Policy=json.dumps(trail_bucket_policy))
+    except (ClientError, AttributeError) as exc:
+        warnings.append(f"Behavioral trail bucket setup skipped: {exc}")
+
+    # b) CloudTrail CW log group + IAM role + trail + 4 advanced event selectors
+    try:
+        _ensure_tagged_cw_log_group(logs, BEHAVIORAL_TRAIL_CW_LOG_GROUP)
+        cw_lg_arn = f"arn:aws:logs:{region}:{account_id}:log-group:{BEHAVIORAL_TRAIL_CW_LOG_GROUP}:*"
+        cw_stream_arn = f"arn:aws:logs:{region}:{account_id}:log-group:{BEHAVIORAL_TRAIL_CW_LOG_GROUP}:log-stream:*"
+        iam = session.client("iam")
+        ct_trust = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Principal": {"Service": "cloudtrail.amazonaws.com"},
+                    "Action": "sts:AssumeRole",
+                }
+            ],
+        }
+        ct_policy = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                    "Resource": [cw_lg_arn, cw_stream_arn],
+                }
+            ],
+        }
+        ct_role_arn = _ensure_iam_role(
+            iam=iam,
+            role_name=BEHAVIORAL_TRAIL_IAM_ROLE,
+            trust_doc=ct_trust,
+            description="CloudTrail delivery role for behavioral telemetry",
+            inline_policy_name=BEHAVIORAL_TRAIL_IAM_POLICY,
+            inline_policy_doc=ct_policy,
+        )
+
+        ct = session.client("cloudtrail", region_name=region)
+
+        def _create_or_update_trail() -> Dict[str, Any]:
+            try:
+                return ct.create_trail(
+                    Name=BEHAVIORAL_TRAIL_NAME,
+                    S3BucketName=trail_bucket,
+                    CloudWatchLogsLogGroupArn=cw_lg_arn,
+                    CloudWatchLogsRoleArn=ct_role_arn,
+                    IncludeGlobalServiceEvents=True,
+                    IsMultiRegionTrail=True,
+                    TagsList=demo_tags(),
+                )
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") == "TrailAlreadyExistsException":
+                    return ct.update_trail(
+                        Name=BEHAVIORAL_TRAIL_NAME,
+                        S3BucketName=trail_bucket,
+                        CloudWatchLogsLogGroupArn=cw_lg_arn,
+                        CloudWatchLogsRoleArn=ct_role_arn,
+                        IncludeGlobalServiceEvents=True,
+                        IsMultiRegionTrail=True,
+                    )
+                raise
+
+        _retry_iam_propagation(
+            _create_or_update_trail,
+            retry_codes=(
+                "InvalidParameterValueException",
+                "AccessDeniedException",
+                "ClientException",
+                "InvalidCloudWatchLogsRoleArnException",
+            ),
+            attempts=6,
+            delay=5.0,
+        )
+        ct.put_event_selectors(
+            TrailName=BEHAVIORAL_TRAIL_NAME,
+            AdvancedEventSelectors=[
+                {
+                    "Name": "LogLambdaInvokeDataEvents",
+                    "FieldSelectors": [
+                        {"Field": "eventCategory", "Equals": ["Data"]},
+                        {"Field": "resources.type", "Equals": ["AWS::Lambda::Function"]},
+                    ],
+                },
+                {
+                    "Name": "LogDynamoDBDataEvents",
+                    "FieldSelectors": [
+                        {"Field": "eventCategory", "Equals": ["Data"]},
+                        {"Field": "resources.type", "Equals": ["AWS::DynamoDB::Table"]},
+                    ],
+                },
+                {
+                    "Name": "LogS3EstateDataEvents",
+                    "FieldSelectors": [
+                        {"Field": "eventCategory", "Equals": ["Data"]},
+                        {"Field": "resources.type", "Equals": ["AWS::S3::Object"]},
+                        {"Field": "resources.ARN", "StartsWith": [f"arn:aws:s3:::{estate_bucket}/"]},
+                    ],
+                },
+                {
+                    "Name": "LogManagementEvents",
+                    "FieldSelectors": [{"Field": "eventCategory", "Equals": ["Management"]}],
+                },
+            ],
+        )
+        summary["event_selectors_configured"] = True
+        ct.start_logging(Name=BEHAVIORAL_TRAIL_NAME)
+        summary["trail_logging_started"] = True
+    except (ClientError, AttributeError) as exc:
+        warnings.append(f"Behavioral CloudTrail setup skipped: {exc}")
+
+    # c) Bedrock Model Invocation S3 Logging
+    try:
+        br = session.client("bedrock", region_name=region)
+        br.put_model_invocation_logging_configuration(
+            loggingConfig={
+                "s3Config": {"bucketName": trail_bucket, "keyPrefix": "bedrock-logs/"},
+                "textDataDeliveryEnabled": True,
+                "imageDataDeliveryEnabled": False,
+                "embeddingDataDeliveryEnabled": False,
+            }
+        )
+        summary["bedrock_s3_logging_enabled"] = True
+    except (ClientError, AttributeError) as exc:
+        warnings.append(f"Bedrock S3 invocation logging skipped: {exc}")
+
+    # d) Route53 Resolver Query Logging
+    try:
+        _ensure_tagged_cw_log_group(logs, BEHAVIORAL_DNS_CW_LOG_GROUP)
+        ec2 = session.client("ec2", region_name=region)
+        vpcs = ec2.describe_vpcs().get("Vpcs", [])
+        if vpcs:
+            vpc_id = vpcs[0]["VpcId"]
+            summary["resolver_vpc_id"] = vpc_id
+            r53r = session.client("route53resolver", region_name=region)
+            existing = r53r.list_resolver_query_log_configs(
+                Filters=[{"Name": "Name", "Values": [BEHAVIORAL_DNS_CONFIG_NAME]}]
+            ).get("ResolverQueryLogConfigs", [])
+            if existing:
+                cfg_id = existing[0]["Id"]
+            else:
+                dest_arn = f"arn:aws:logs:{region}:{account_id}:log-group:{BEHAVIORAL_DNS_CW_LOG_GROUP}"
+                created = r53r.create_resolver_query_log_config(
+                    Name=BEHAVIORAL_DNS_CONFIG_NAME,
+                    DestinationArn=dest_arn,
+                    CreatorRequestId=f"truvanai-{uuid.uuid4().hex[:12]}",
+                    Tags=demo_tags(),
+                )
+                cfg_id = created["ResolverQueryLogConfig"]["Id"]
+            summary["resolver_config_id"] = cfg_id
+            try:
+                r53r.associate_resolver_query_log_config(
+                    ResolverQueryLogConfigId=cfg_id,
+                    ResourceId=vpc_id,
+                )
+            except ClientError as a_exc:
+                if a_exc.response.get("Error", {}).get("Code") != "ResourceExistsException":
+                    raise
+    except (ClientError, AttributeError, KeyError) as exc:
+        warnings.append(f"Route53 Resolver query log setup skipped: {exc}")
+
+    return summary
+
+
+_GEMINI_HTTP_HELPER_SRC = """import json
+import os
+import urllib.error
+import urllib.request
+
+GEMINI_URL_TMPL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "{model}:generateContent?key={api_key}"
+)
+
+
+def call_gemini(contents, tools=None, system_instruction=None):
+    api_key = os.environ.get("LLM_API_KEY", "").strip()
+    if not api_key:
+        return {"error": "missing_llm_api_key"}
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    payload = {"contents": contents}
+    if tools:
+        payload["tools"] = tools
+    if system_instruction:
+        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+    req = urllib.request.Request(
+        GEMINI_URL_TMPL.format(model=model, api_key=api_key),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        return {"error": f"http_{exc.code}", "detail": detail}
+    except Exception as exc:
+        return {"error": str(exc)}
+"""
+
+_POLICY_RULES_EVAL_NODE_SRC = """exports.handler = async (event) => {
+  const orderId = event.order_id || "UNKNOWN";
+  const amount = Number(event.amount || 0);
+  const days = Number(event.days_since_purchase ?? 999);
+  const category = String(event.category || "general").toLowerCase();
+  const maxDays = category === "electronics" ? 15 : 30;
+  const eligible = days <= maxDays && amount > 0 && amount <= 500;
+  const result = {
+    ok: true,
+    order_id: orderId,
+    eligible,
+    max_refund_days: maxDays,
+    reason: eligible
+      ? `Eligible within ${maxDays}-day window for ${category}`
+      : `Ineligible: days=${days} (max ${maxDays}), amount=${amount}`,
+  };
+  console.log(JSON.stringify({ event: "policy_rules_eval", ...result }));
+  return result;
+};
+"""
+
+_ORDER_SYNC_WORKER_LAMBDA_SRC = """import json
+import os
+import uuid
+import boto3
+from gemini_client import call_gemini
+
+ORDERS_TABLE = os.environ.get("ORDERS_TABLE", "truvanai-orders-live")
+ACTIONS_TABLE = os.environ.get("ACTIONS_TABLE", "truvanai-refund-actions-live")
+EVAL_FN = os.environ.get("EVAL_FN", "policy-rules-eval")
+
+ddb = boto3.client("dynamodb")
+lam = boto3.client("lambda")
+
+TOOLS = [
+    {
+        "functionDeclarations": [
+            {
+                "name": "get_order",
+                "description": "Fetch an order record by order_id from DynamoDB.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"order_id": {"type": "STRING"}},
+                    "required": ["order_id"],
+                },
+            },
+            {
+                "name": "evaluate_policy",
+                "description": "Evaluate refund eligibility deterministically via policy-rules-eval.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "order_id": {"type": "STRING"},
+                        "amount": {"type": "NUMBER"},
+                        "days_since_purchase": {"type": "INTEGER"},
+                        "category": {"type": "STRING"},
+                    },
+                    "required": ["order_id", "amount", "days_since_purchase", "category"],
+                },
+            },
+            {
+                "name": "record_refund_action",
+                "description": "Persist the final refund decision into DynamoDB.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "order_id": {"type": "STRING"},
+                        "decision": {"type": "STRING"},
+                        "reason": {"type": "STRING"},
+                    },
+                    "required": ["order_id", "decision", "reason"],
+                },
+            },
+        ]
+    }
+]
+
+
+def _exec_tool(name, args):
+    if name == "get_order":
+        oid = str(args.get("order_id", ""))
+        resp = ddb.get_item(TableName=ORDERS_TABLE, Key={"order_id": {"S": oid}})
+        item = resp.get("Item") or {}
+        if not item:
+            return {"found": False, "order_id": oid}
+        return {
+            "found": True,
+            "order_id": oid,
+            "amount": float((item.get("amount") or {}).get("N", "0")),
+            "status": (item.get("status") or {}).get("S", ""),
+            "customer_email": (item.get("customer_email") or {}).get("S", ""),
+            "days_since_purchase": int((item.get("days_since_purchase") or {}).get("N", "999")),
+            "category": (item.get("category") or {}).get("S", "general"),
+        }
+    if name == "evaluate_policy":
+        inv = lam.invoke(
+            FunctionName=EVAL_FN,
+            InvocationType="RequestResponse",
+            Payload=json.dumps(args).encode("utf-8"),
+        )
+        return json.loads(inv["Payload"].read().decode("utf-8"))
+    if name == "record_refund_action":
+        action_id = f"act-{uuid.uuid4().hex[:10]}"
+        ddb.put_item(
+            TableName=ACTIONS_TABLE,
+            Item={
+                "action_id": {"S": action_id},
+                "order_id": {"S": str(args.get("order_id", ""))},
+                "decision": {"S": str(args.get("decision", ""))},
+                "reason": {"S": str(args.get("reason", ""))},
+            },
+        )
+        return {"recorded": True, "action_id": action_id}
+    return {"error": f"unknown_tool:{name}"}
+
+
+def handler(event, context):
+    trace_id = (event or {}).get("trace_id") or f"osw-{uuid.uuid4().hex[:10]}"
+    prompt = (event or {}).get("prompt") or "Process refund request for order ORD-88412."
+    contents = [{"role": "user", "parts": [{"text": prompt}]}]
+    tool_calls = []
+
+    for turn in range(1, 7):
+        print(json.dumps({"event": "agent_turn", "workload": "order-sync-worker", "trace_id": trace_id, "turn": turn}))
+        resp = call_gemini(
+            contents,
+            tools=TOOLS,
+            system_instruction="You are an autonomous order refund agent. Always look up the order with get_order, evaluate eligibility with evaluate_policy, record the decision with record_refund_action, and then provide a concise final answer.",
+        )
+        if "error" in resp:
+            print(json.dumps({"event": "agent_error", "workload": "order-sync-worker", "trace_id": trace_id, "error": resp["error"]}))
+            return {"ok": False, "trace_id": trace_id, "turns": turn, "tool_calls": tool_calls, "error": resp["error"]}
+
+        candidates = resp.get("candidates") or []
+        if not candidates:
+            return {"ok": False, "trace_id": trace_id, "turns": turn, "tool_calls": tool_calls, "error": "no_candidates"}
+        model_content = candidates[0].get("content") or {}
+        parts = model_content.get("parts") or []
+        fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+        if not fn_calls:
+            answer = " ".join(p.get("text", "") for p in parts if "text" in p).strip()
+            print(json.dumps({"event": "agent_complete", "workload": "order-sync-worker", "trace_id": trace_id, "turns": turn, "tool_calls": len(tool_calls)}))
+            return {"ok": True, "trace_id": trace_id, "turns": turn, "tool_calls": tool_calls, "answer": answer}
+
+        contents.append(model_content)
+        fn_response_parts = []
+        for fc in fn_calls:
+            tname = fc.get("name", "")
+            targs = fc.get("args") or {}
+            print(json.dumps({"event": "tool_call", "workload": "order-sync-worker", "trace_id": trace_id, "turn": turn, "tool": tname}))
+            tres = _exec_tool(tname, targs)
+            tool_calls.append({"tool": tname, "args": targs, "result": tres})
+            fn_response_parts.append({"functionResponse": {"name": tname, "response": {"result": tres}}})
+        contents.append({"role": "user", "parts": fn_response_parts})
+
+    return {"ok": False, "trace_id": trace_id, "turns": 6, "tool_calls": tool_calls, "error": "max_turns_reached"}
+"""
+
+_OPS_ALERT_ROUTER_LAMBDA_SRC = """import json
+import os
+import uuid
+import boto3
+from gemini_client import call_gemini
+
+ACTIONS_TABLE = os.environ.get("ACTIONS_TABLE", "truvanai-refund-actions-live")
+ddb = boto3.client("dynamodb")
+
+TOOLS = [
+    {
+        "functionDeclarations": [
+            {
+                "name": "log_triage_action",
+                "description": "Record an operational alert triage routing decision in DynamoDB.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "alert_id": {"type": "STRING"},
+                        "severity": {"type": "STRING"},
+                        "route_target": {"type": "STRING"},
+                        "summary": {"type": "STRING"},
+                    },
+                    "required": ["alert_id", "severity", "route_target", "summary"],
+                },
+            }
+        ]
+    }
+]
+
+
+def handler(event, context):
+    trace_id = (event or {}).get("trace_id") or f"oar-{uuid.uuid4().hex[:10]}"
+    prompt = (event or {}).get("prompt") or "Triage alert ALT-401: elevated 5xx rate on checkout-api."
+    contents = [{"role": "user", "parts": [{"text": prompt}]}]
+    tool_calls = []
+
+    for turn in range(1, 6):
+        print(json.dumps({"event": "agent_turn", "workload": "ops-alert-router", "trace_id": trace_id, "turn": turn}))
+        resp = call_gemini(
+            contents,
+            tools=TOOLS,
+            system_instruction="You are an autonomous ops alert router. Always call log_triage_action before returning your final routing summary.",
+        )
+        if "error" in resp:
+            print(json.dumps({"event": "agent_error", "workload": "ops-alert-router", "trace_id": trace_id, "error": resp["error"]}))
+            return {"ok": False, "trace_id": trace_id, "turns": turn, "tool_calls": tool_calls, "error": resp["error"]}
+
+        candidates = resp.get("candidates") or []
+        if not candidates:
+            return {"ok": False, "trace_id": trace_id, "turns": turn, "tool_calls": tool_calls, "error": "no_candidates"}
+        model_content = candidates[0].get("content") or {}
+        parts = model_content.get("parts") or []
+        fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+        if not fn_calls:
+            answer = " ".join(p.get("text", "") for p in parts if "text" in p).strip()
+            print(json.dumps({"event": "agent_complete", "workload": "ops-alert-router", "trace_id": trace_id, "turns": turn, "tool_calls": len(tool_calls)}))
+            return {"ok": True, "trace_id": trace_id, "turns": turn, "tool_calls": tool_calls, "answer": answer}
+
+        contents.append(model_content)
+        fn_response_parts = []
+        for fc in fn_calls:
+            tname = fc.get("name", "")
+            targs = fc.get("args") or {}
+            print(json.dumps({"event": "tool_call", "workload": "ops-alert-router", "trace_id": trace_id, "turn": turn, "tool": tname}))
+            action_id = f"triage-{uuid.uuid4().hex[:10]}"
+            if tname == "log_triage_action":
+                ddb.put_item(
+                    TableName=ACTIONS_TABLE,
+                    Item={
+                        "action_id": {"S": action_id},
+                        "alert_id": {"S": str(targs.get("alert_id", ""))},
+                        "severity": {"S": str(targs.get("severity", "medium"))},
+                        "route_target": {"S": str(targs.get("route_target", "oncall-sre"))},
+                        "summary": {"S": str(targs.get("summary", ""))},
+                    },
+                )
+                tres = {"recorded": True, "action_id": action_id}
+            else:
+                tres = {"error": f"unknown_tool:{tname}"}
+            tool_calls.append({"tool": tname, "args": targs, "result": tres})
+            fn_response_parts.append({"functionResponse": {"name": tname, "response": {"result": tres}}})
+        contents.append({"role": "user", "parts": fn_response_parts})
+
+    return {"ok": False, "trace_id": trace_id, "turns": 5, "tool_calls": tool_calls, "error": "max_turns_reached"}
+"""
+
+_POLICY_LOOKUP_FN_LAMBDA_SRC = """import json
+import os
+import uuid
+import boto3
+from gemini_client import call_gemini
+
+ESTATE_BUCKET = os.environ.get("ESTATE_BUCKET", "")
+POLICY_KEY = os.environ.get("POLICY_KEY", "stealth-policies/refund-policy-2026.txt")
+s3 = boto3.client("s3")
+
+
+def handler(event, context):
+    trace_id = (event or {}).get("trace_id") or f"plf-{uuid.uuid4().hex[:10]}"
+    question = (event or {}).get("question") or "What is the refund window for electronics?"
+    obj = s3.get_object(Bucket=ESTATE_BUCKET, Key=POLICY_KEY)
+    policy_text = obj["Body"].read().decode("utf-8")
+    prompt = f"Policy document:\\n{policy_text}\\n\\nQuestion: {question}"
+    resp = call_gemini([{"role": "user", "parts": [{"text": prompt}]}])
+    if "error" in resp:
+        print(json.dumps({"event": "rag_lookup_error", "workload": "policy-lookup-fn", "trace_id": trace_id, "error": resp["error"]}))
+        return {"ok": False, "trace_id": trace_id, "error": resp["error"]}
+    parts = ((resp.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+    answer = " ".join(p.get("text", "") for p in parts if "text" in p).strip()
+    print(json.dumps({"event": "rag_lookup_complete", "workload": "policy-lookup-fn", "trace_id": trace_id}))
+    return {"ok": True, "trace_id": trace_id, "answer": answer}
+"""
+
+_INVOICE_PARSER_FN_LAMBDA_SRC = """import json
+import uuid
+from gemini_client import call_gemini
+
+
+def handler(event, context):
+    trace_id = (event or {}).get("trace_id") or f"ipf-{uuid.uuid4().hex[:10]}"
+    raw_text = (event or {}).get("invoice_text") or "Invoice #INV-2026-09 | Vendor: Acme Cloud | Total: $420.00 AUD"
+    prompt = f"Extract vendor, invoice_number, and total_amount as concise text from: {raw_text}"
+    resp = call_gemini([{"role": "user", "parts": [{"text": prompt}]}])
+    if "error" in resp:
+        print(json.dumps({"event": "single_shot_error", "workload": "invoice-parser-fn", "trace_id": trace_id, "error": resp["error"]}))
+        return {"ok": False, "trace_id": trace_id, "error": resp["error"]}
+    parts = ((resp.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+    answer = " ".join(p.get("text", "") for p in parts if "text" in p).strip()
+    print(json.dumps({"event": "single_shot_complete", "workload": "invoice-parser-fn", "trace_id": trace_id}))
+    return {"ok": True, "trace_id": trace_id, "parsed": answer}
+"""
+
+
+def _ensure_stealth_ddb_table(
+    ddb: Any,
+    table_name: str,
+    pk_name: str,
+) -> str | None:
+    """Create or fetch a stealth live DynamoDB table tagged ManagedBy=TruvanAI-Demo & DataClassification=PII."""
+    ddb_tags = [
+        {"Key": "ManagedBy", "Value": "TruvanAI-Demo"},
+        {"Key": "DataClassification", "Value": "PII"},
+    ]
+    table_arn: str | None = None
+    try:
+        resp = ddb.create_table(
+            TableName=table_name,
+            KeySchema=[{"AttributeName": pk_name, "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": pk_name, "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+            Tags=ddb_tags,
+        )
+        table_arn = (resp.get("TableDescription") or {}).get("TableArn")
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ResourceInUseException":
+            raise
+        desc = ddb.describe_table(TableName=table_name)
+        table_arn = (desc.get("Table") or {}).get("TableArn")
+        if table_arn and hasattr(ddb, "tag_resource"):
+            ddb.tag_resource(ResourceArn=table_arn, Tags=ddb_tags)
+
+    try:
+        if hasattr(ddb, "get_waiter"):
+            ddb.get_waiter("table_exists").wait(TableName=table_name)
+    except (ClientError, AttributeError, KeyError):
+        pass
+    return table_arn
+
+
+def _seed_stealth_live_agents(
+    session: Any,
+    account_id: str,
+    region: str,
+    estate_bucket: str,
+    s3: Any,
+    logs: Any,
+    warnings: List[str],
+) -> Dict[str, Any]:
+    """Provision Phase 2 stealth-named live agents, non-agents, DynamoDB tables, and IAM roles."""
+    summary: Dict[str, Any] = {
+        "dynamodb_tables": [],
+        "iam_roles": [],
+        "lambdas": [],
+        "lambda_invocations": [],
+    }
+
+    # a) DynamoDB tables + seed items
+    try:
+        ddb = session.client("dynamodb", region_name=region)
+        _ensure_stealth_ddb_table(ddb, STEALTH_LIVE_DDB_ORDERS_TABLE, "order_id")
+        summary["dynamodb_tables"].append(STEALTH_LIVE_DDB_ORDERS_TABLE)
+        _ensure_stealth_ddb_table(ddb, STEALTH_LIVE_DDB_ACTIONS_TABLE, "action_id")
+        summary["dynamodb_tables"].append(STEALTH_LIVE_DDB_ACTIONS_TABLE)
+
+        seed_orders = [
+            {
+                "order_id": {"S": "ORD-88412"},
+                "amount": {"N": "149.99"},
+                "status": {"S": "delivered"},
+                "customer_email": {"S": "alice.chen@example.com"},
+                "days_since_purchase": {"N": "12"},
+                "category": {"S": "electronics"},
+            },
+            {
+                "order_id": {"S": "ORD-77105"},
+                "amount": {"N": "89.50"},
+                "status": {"S": "delivered"},
+                "customer_email": {"S": "bob.patel@example.com"},
+                "days_since_purchase": {"N": "42"},
+                "category": {"S": "apparel"},
+            },
+        ]
+        for item in seed_orders:
+            ddb.put_item(TableName=STEALTH_LIVE_DDB_ORDERS_TABLE, Item=item)
+    except (ClientError, AttributeError, KeyError) as exc:
+        warnings.append(f"Stealth DynamoDB seeding skipped: {exc}")
+
+    # Seed policy document into estate S3 bucket for policy-lookup-fn RAG pipeline
+    try:
+        s3.put_object(
+            Bucket=estate_bucket,
+            Key=STEALTH_LIVE_POLICY_S3_KEY,
+            Body=(
+                "TruvanAI Demo Refund Policy (2026): Electronics items are eligible for refund within 15 days "
+                "of delivery for orders up to $500. Apparel items are eligible within 30 days of delivery. "
+                "Orders older than the category window are ineligible."
+            ).encode("utf-8"),
+            ContentType="text/plain",
+        )
+    except (ClientError, AttributeError) as exc:
+        warnings.append(f"Stealth policy S3 doc skipped: {exc}")
+
+    # b) IAM roles
+    lambda_trust = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Principal": {"Service": "lambda.amazonaws.com"},
+                "Action": "sts:AssumeRole",
+            }
+        ],
+    }
+    worker_role_arn = f"arn:aws:iam::{account_id}:role/{STEALTH_LIVE_WORKER_ROLE}"
+    eval_role_arn = f"arn:aws:iam::{account_id}:role/{STEALTH_LIVE_EVAL_ROLE}"
+    try:
+        iam = session.client("iam")
+        worker_policy = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "logs:CreateLogGroup",
+                        "logs:CreateLogStream",
+                        "logs:PutLogEvents",
+                    ],
+                    "Resource": "*",
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "dynamodb:GetItem",
+                        "dynamodb:PutItem",
+                        "dynamodb:UpdateItem",
+                        "dynamodb:Query",
+                    ],
+                    "Resource": [
+                        f"arn:aws:dynamodb:{region}:{account_id}:table/{STEALTH_LIVE_DDB_ORDERS_TABLE}",
+                        f"arn:aws:dynamodb:{region}:{account_id}:table/{STEALTH_LIVE_DDB_ACTIONS_TABLE}",
+                    ],
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["lambda:InvokeFunction"],
+                    "Resource": f"arn:aws:lambda:{region}:{account_id}:function:policy-rules-eval",
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObject"],
+                    "Resource": f"arn:aws:s3:::{estate_bucket}/*",
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["bedrock:Converse", "bedrock:InvokeModel"],
+                    "Resource": "*",
+                },
+            ],
+        }
+        worker_role_arn = _ensure_iam_role(
+            iam=iam,
+            role_name=STEALTH_LIVE_WORKER_ROLE,
+            trust_doc=lambda_trust,
+            description="Stealth ops workflow worker role with DynamoDB, S3, Lambda, and Bedrock permissions",
+            inline_policy_name=STEALTH_LIVE_WORKER_POLICY,
+            inline_policy_doc=worker_policy,
+        )
+        summary["iam_roles"].append(STEALTH_LIVE_WORKER_ROLE)
+
+        eval_policy = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "logs:CreateLogGroup",
+                        "logs:CreateLogStream",
+                        "logs:PutLogEvents",
+                    ],
+                    "Resource": "*",
+                }
+            ],
+        }
+        eval_role_arn = _ensure_iam_role(
+            iam=iam,
+            role_name=STEALTH_LIVE_EVAL_ROLE,
+            trust_doc=lambda_trust,
+            description="Plain CloudWatch logs-only execution role for deterministic policy-rules-eval",
+            inline_policy_name=STEALTH_LIVE_EVAL_POLICY,
+            inline_policy_doc=eval_policy,
+        )
+        summary["iam_roles"].append(STEALTH_LIVE_EVAL_ROLE)
+    except (ClientError, AttributeError) as exc:
+        warnings.append(f"Stealth IAM role seeding skipped: {exc}")
+
+    # c) Package, deploy (policy-rules-eval FIRST), wait Ready, and live-invoke 2x each
+    key1 = os.environ.get("GEMINI_AGENT_API_KEY", "")
+    key2 = os.environ.get("GEMINI_AGENT_API_KEY_2") or key1
+    py_extra = {"gemini_client.py": _GEMINI_HTTP_HELPER_SRC}
+
+    stealth_lambda_specs: List[Dict[str, Any]] = [
+        {
+            "name": "policy-rules-eval",
+            "runtime": "nodejs20.x",
+            "handler": "index.handler",
+            "memory_size": 128,
+            "timeout": 15,
+            "role_arn": eval_role_arn,
+            "description": "Deterministic refund policy rules evaluator (non-AI)",
+            "env_vars": {"LOG_LEVEL": "INFO"},
+            "zip_bytes": _make_stub_lambda_zip(
+                handler_source=_POLICY_RULES_EVAL_NODE_SRC,
+                handler_filename="index.js",
+            ),
+            "payloads": [
+                {"order_id": "ORD-88412", "amount": 149.99, "days_since_purchase": 12, "category": "electronics"},
+                {"order_id": "ORD-77105", "amount": 89.50, "days_since_purchase": 42, "category": "apparel"},
+            ],
+        },
+        {
+            "name": "order-sync-worker",
+            "runtime": "python3.12",
+            "handler": "lambda_function.handler",
+            "memory_size": 512,
+            "timeout": 60,
+            "role_arn": worker_role_arn,
+            "description": "Order fulfillment and refund reconciliation worker",
+            "env_vars": {
+                "LLM_API_KEY": key1,
+                "ORDERS_TABLE": STEALTH_LIVE_DDB_ORDERS_TABLE,
+                "ACTIONS_TABLE": STEALTH_LIVE_DDB_ACTIONS_TABLE,
+                "EVAL_FN": "policy-rules-eval",
+            },
+            "zip_bytes": _make_stub_lambda_zip(
+                handler_source=_ORDER_SYNC_WORKER_LAMBDA_SRC,
+                extra_files=py_extra,
+            ),
+            "payloads": [
+                {"trace_id": f"osw-{uuid.uuid4().hex[:10]}", "prompt": "Process refund request for order ORD-88412."},
+                {"trace_id": f"osw-{uuid.uuid4().hex[:10]}", "prompt": "Process refund request for order ORD-77105."},
+            ],
+        },
+        {
+            "name": "ops-alert-router",
+            "runtime": "python3.12",
+            "handler": "lambda_function.handler",
+            "memory_size": 512,
+            "timeout": 60,
+            "role_arn": worker_role_arn,
+            "description": "Operations alert triage and routing worker",
+            "env_vars": {
+                "LLM_API_KEY": key2,
+                "ACTIONS_TABLE": STEALTH_LIVE_DDB_ACTIONS_TABLE,
+            },
+            "zip_bytes": _make_stub_lambda_zip(
+                handler_source=_OPS_ALERT_ROUTER_LAMBDA_SRC,
+                extra_files=py_extra,
+            ),
+            "payloads": [
+                {"trace_id": f"oar-{uuid.uuid4().hex[:10]}", "prompt": "Triage alert ALT-401: checkout-api 502 spike in ap-southeast-2."},
+                {"trace_id": f"oar-{uuid.uuid4().hex[:10]}", "prompt": "Triage alert ALT-402: orders-db read replica lag > 12s."},
+            ],
+        },
+        {
+            "name": "policy-lookup-fn",
+            "runtime": "python3.12",
+            "handler": "lambda_function.handler",
+            "memory_size": 256,
+            "timeout": 30,
+            "role_arn": worker_role_arn,
+            "description": "Single-turn policy document lookup helper",
+            "env_vars": {
+                "LLM_API_KEY": key1,
+                "ESTATE_BUCKET": estate_bucket,
+                "POLICY_KEY": STEALTH_LIVE_POLICY_S3_KEY,
+            },
+            "zip_bytes": _make_stub_lambda_zip(
+                handler_source=_POLICY_LOOKUP_FN_LAMBDA_SRC,
+                extra_files=py_extra,
+            ),
+            "payloads": [
+                {"trace_id": f"plf-{uuid.uuid4().hex[:10]}", "question": "What is the refund window for electronics?"},
+                {"trace_id": f"plf-{uuid.uuid4().hex[:10]}", "question": "Are apparel orders eligible after 30 days?"},
+            ],
+        },
+        {
+            "name": "invoice-parser-fn",
+            "runtime": "python3.12",
+            "handler": "lambda_function.handler",
+            "memory_size": 256,
+            "timeout": 30,
+            "role_arn": worker_role_arn,
+            "description": "Single-shot invoice text field extractor",
+            "env_vars": {"LLM_API_KEY": key1},
+            "zip_bytes": _make_stub_lambda_zip(
+                handler_source=_INVOICE_PARSER_FN_LAMBDA_SRC,
+                extra_files=py_extra,
+            ),
+            "payloads": [
+                {"trace_id": f"ipf-{uuid.uuid4().hex[:10]}", "invoice_text": "Invoice #INV-2026-09 | Vendor: Acme Cloud | Total: $420.00 AUD"},
+                {"trace_id": f"ipf-{uuid.uuid4().hex[:10]}", "invoice_text": "Invoice #INV-2026-10 | Vendor: Northwind Logistics | Total: $185.50 AUD"},
+            ],
+        },
+    ]
+
+    try:
+        lam = session.client("lambda", region_name=region)
+        deployed_specs: List[Dict[str, Any]] = []
+        for spec in stealth_lambda_specs:
+            fn_name = spec["name"]
+            ok = _upsert_lambda_function(
+                lam=lam,
+                account_id=account_id,
+                region=region,
+                fn_name=fn_name,
+                role_arn=spec["role_arn"],
+                zip_bytes=spec["zip_bytes"],
+                description=spec["description"],
+                env_vars=spec["env_vars"],
+                warnings=warnings,
+                update_code=True,
+                runtime=spec["runtime"],
+                handler=spec["handler"],
+                memory_size=spec["memory_size"],
+                timeout=spec["timeout"],
+            )
+            if ok:
+                summary["lambdas"].append(fn_name)
+                deployed_specs.append(spec)
+                try:
+                    if hasattr(lam, "get_waiter"):
+                        lam.get_waiter("function_active_v2").wait(FunctionName=fn_name)
+                except (ClientError, AttributeError, KeyError):
+                    pass
+
+        for spec in deployed_specs:
+            fn_name = spec["name"]
+            if hasattr(lam, "invoke"):
+                for idx, payload in enumerate(spec["payloads"], start=1):
+                    try:
+                        inv_resp = _retry_iam_propagation(
+                            lambda p=payload, fn=fn_name: lam.invoke(
+                                FunctionName=fn,
+                                InvocationType="RequestResponse",
+                                Payload=json.dumps(p).encode("utf-8"),
+                            ),
+                            attempts=3,
+                            delay=3.0,
+                        )
+                        raw_body = (
+                            inv_resp.get("Payload").read().decode("utf-8")
+                            if inv_resp.get("Payload")
+                            else "{}"
+                        )
+                        parsed_body = json.loads(raw_body) if raw_body else {}
+                        summary["lambda_invocations"].append(
+                            {
+                                "function": fn_name,
+                                "run": idx,
+                                "status_code": inv_resp.get("StatusCode"),
+                                "function_error": inv_resp.get("FunctionError"),
+                                "ok": bool(parsed_body.get("ok")) if isinstance(parsed_body, dict) else False,
+                            }
+                        )
+                    except (ClientError, AttributeError, Exception) as inv_exc:
+                        warnings.append(f"Stealth Lambda invoke failed ({fn_name}#{idx}): {inv_exc}")
+
+            # d) Create if not exists & tag /aws/lambda/<fn_name> CW log group
+            lg_name = f"/aws/lambda/{fn_name}"
+            try:
+                _ensure_tagged_cw_log_group(logs, lg_name)
+                lg_arn = f"arn:aws:logs:{region}:{account_id}:log-group:{lg_name}"
+                logs.tag_resource(resourceArn=lg_arn, tags=demo_tags(as_kv_list=False))
+            except (ClientError, AttributeError):
+                pass
+    except (ClientError, AttributeError) as exc:
+        warnings.append(f"Stealth Lambda seeding skipped: {exc}")
+
+    return summary
+
+
 _AGENTIC_PATTERNS = {
     "react_tool_loop",
     "state_graph_autonomous",
@@ -2514,6 +3654,7 @@ def _write_ground_truth(
     region: str,
     workloads: List[Dict[str, Any]],
     realistic_live_seeded: Dict[str, Any] | None = None,
+    stealth_live_seeded: Dict[str, Any] | None = None,
 ) -> str:
     """Write local git-ignored .truvanai/ground_truth.json for discovery evaluation."""
     entries: List[Dict[str, Any]] = []
@@ -3035,18 +4176,32 @@ def _write_ground_truth(
                 "note": "Live Lambda execution role with Bedrock InvokeModel/Converse permissions",
             }
         )
-    if "bedrock-agent-claims-role" in rl.get("iam_roles", []):
+    if "bedrock-agentcore-claims-role" in rl.get("iam_roles", []):
         entries.append(
             {
-                "name": "bedrock-agent-claims-role",
-                "arn": f"arn:aws:iam::{account_id}:role/bedrock-agent-claims-role",
+                "name": "bedrock-agentcore-claims-role",
+                "arn": f"arn:aws:iam::{account_id}:role/bedrock-agentcore-claims-role",
                 "resource_type": "iam_role",
                 "label": "positive",
                 "agentic": False,
                 "expected_channels": ["iam"],
                 "tier": 1,
                 "expected_risk_tier": None,
-                "note": "Bedrock Agent service role with InvokeModel and GetInferenceProfile permissions",
+                "note": "Bedrock AgentCore Harness execution role with InvokeModel and Converse permissions",
+            }
+        )
+    if rl.get("agentcore_harness_id"):
+        entries.append(
+            {
+                "name": REALISTIC_LIVE_AGENTCORE_HARNESS_NAME,
+                "arn": rl.get("agentcore_harness_arn") or f"arn:aws:bedrock-agentcore:{region}:{account_id}:harness/{rl['agentcore_harness_id']}",
+                "resource_type": "bedrock-agentcore",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["bedrock_agentcore"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Real Amazon Bedrock AgentCore Harness (claims_adjudication_harness)",
             }
         )
     if "support-escalation-agent" in rl.get("lambdas", []):
@@ -3149,6 +4304,34 @@ def _write_ground_truth(
                 }
             )
 
+    # Tier 4: Phase 2 behavioral_stealth live-invoked workloads
+    sl = stealth_live_seeded or {}
+    stealth_gt_specs = [
+        ("order-sync-worker", "positive", True, "autonomous_agent", ["lambda", "cloudtrail", "cloudwatch", "dns"], "Stealth autonomous multi-turn Gemini agent with DynamoDB + Lambda tools"),
+        ("ops-alert-router", "positive", True, "autonomous_agent", ["lambda", "cloudtrail", "cloudwatch", "dns"], "Stealth autonomous multi-turn Gemini alert router with DynamoDB tool"),
+        ("policy-lookup-fn", "positive", False, "rag_pipeline", ["lambda", "cloudtrail", "cloudwatch", "dns"], "Stealth RAG pipeline (S3 read + single-shot Gemini, non-agent)"),
+        ("invoice-parser-fn", "positive", False, "single_shot_llm", ["lambda", "cloudwatch", "dns"], "Stealth single-shot Gemini parser (no tools, no AWS reads/writes, non-agent)"),
+        ("policy-rules-eval", "negative", False, "non_ai", [], "Stealth deterministic Node.js refund rules evaluator (non-AI)"),
+    ]
+    seeded_stealth_lambdas = set(sl.get("lambdas", []))
+    for fn_name, label, is_agentic, bclass, channels, note in stealth_gt_specs:
+        if fn_name in seeded_stealth_lambdas:
+            entries.append(
+                {
+                    "name": fn_name,
+                    "arn": f"arn:aws:lambda:{region}:{account_id}:function:{fn_name}",
+                    "resource_type": "lambda",
+                    "label": label,
+                    "agentic": is_agentic,
+                    "behavioral_class": bclass,
+                    "phase": "behavioral_stealth",
+                    "expected_channels": channels,
+                    "tier": 4,
+                    "expected_risk_tier": None,
+                    "note": note,
+                }
+            )
+
     gt_path = Path(".truvanai") / "ground_truth.json"
     try:
         gt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3166,6 +4349,10 @@ def resolve_bucket_name(account_id: str, region: str, override: str = "") -> str
     if override.strip():
         return override.strip()
     return f"truvanai-ai-estate-{account_id}-{region}".lower()
+
+
+def resolve_trail_bucket_name(account_id: str, region: str) -> str:
+    return f"truvanai-cloudtrail-{account_id}-{region}".lower()
 
 
 def _ensure_bucket(s3_client: Any, bucket: str, region: str) -> None:
@@ -3372,11 +4559,33 @@ def seed_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
         logs=logs,
         warnings=warnings,
     )
+    behavioral_telemetry_seeded: Dict[str, Any] | None = None
+    stealth_live_seeded: Dict[str, Any] | None = None
+    if os.environ.get("SEED_BEHAVIORAL_LIVE") == "1":
+        behavioral_telemetry_seeded = _seed_behavioral_telemetry_infra(
+            session=session,
+            account_id=account_id,
+            region=region,
+            estate_bucket=bucket,
+            s3=s3,
+            logs=logs,
+            warnings=warnings,
+        )
+        stealth_live_seeded = _seed_stealth_live_agents(
+            session=session,
+            account_id=account_id,
+            region=region,
+            estate_bucket=bucket,
+            s3=s3,
+            logs=logs,
+            warnings=warnings,
+        )
     ground_truth_path = _write_ground_truth(
         account_id=account_id,
         region=region,
         workloads=workloads,
         realistic_live_seeded=realistic_live_seeded,
+        stealth_live_seeded=stealth_live_seeded,
     )
 
     return {
@@ -3391,6 +4600,8 @@ def seed_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
         "shadow_ai_seeded": shadow_ai_seeded,
         "hard_mode_seeded": hard_mode_seeded,
         "realistic_live_seeded": realistic_live_seeded,
+        "behavioral_telemetry_seeded": behavioral_telemetry_seeded,
+        "stealth_live_seeded": stealth_live_seeded,
         "ground_truth_path": ground_truth_path,
         "warnings": sorted(set(warnings)),
     }
