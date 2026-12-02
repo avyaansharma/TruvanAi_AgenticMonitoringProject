@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import json
 import logging
 import os
 from pathlib import Path
 import time
+import uuid
 import zipfile
 from typing import Any, Dict, List
 
@@ -75,16 +77,99 @@ HARD_MODE_DNS_LOOKALIKES = [
 ]
 HARD_MODE_BENIGN_DOMAINS = [
     "github.com.",
+    "api.github.com.",
+    "raw.githubusercontent.com.",
     "s3.amazonaws.com.",
+    "s3.ap-southeast-2.amazonaws.com.",
     "pypi.org.",
+    "files.pythonhosted.org.",
     "registry.npmjs.org.",
     "cdn.jsdelivr.net.",
     "sts.ap-southeast-2.amazonaws.com.",
     "logs.ap-southeast-2.amazonaws.com.",
+    "ssm.ap-southeast-2.amazonaws.com.",
+    "secretsmanager.ap-southeast-2.amazonaws.com.",
+    "ecr.ap-southeast-2.amazonaws.com.",
+    "api.ecr.ap-southeast-2.amazonaws.com.",
+    "kms.ap-southeast-2.amazonaws.com.",
+    "monitoring.ap-southeast-2.amazonaws.com.",
     "slack.com.",
+    "hooks.slack.com.",
     "datadoghq.com.",
+    "http-intake.logs.datadoghq.com.",
     "docker.io.",
+    "registry-1.docker.io.",
+    "auth.docker.io.",
+    "sentry.io.",
+    "o450123.ingest.sentry.io.",
+    "pagerduty.com.",
+    "events.pagerduty.com.",
+    "okta.com.",
+    "acme-corp.okta.com.",
+    "stripe.com.",
+    "api.stripe.com.",
+    "twilio.com.",
+    "api.twilio.com.",
+    "sendgrid.net.",
+    "api.sendgrid.com.",
+    "cloudflare.com.",
+    "fonts.googleapis.com.",
+    "deb.debian.org.",
+    "security.debian.org.",
+    "archive.ubuntu.com.",
+    "internal-auth.corp.local.",
+    "metrics.corp.local.",
 ]
+
+REALISTIC_LIVE_IAM_ROLES = {
+    "bedrock-model-invocation-logging-role": "BedrockModelInvocationCWLogging",
+    "customer-ops-agent-exec-role": "CustomerOpsAgentBedrockExec",
+    "bedrock-agent-claims-role": "BedrockAgentClaimsInvoke",
+}
+REALISTIC_LIVE_AI_LAMBDAS = [
+    "support-escalation-agent",
+    "incident-triage-agent",
+    "doc-summarizer-fn",
+]
+REALISTIC_LIVE_PLAIN_LAMBDAS = [
+    "ledger-reconciler-fn",
+]
+REALISTIC_LIVE_LAMBDAS = REALISTIC_LIVE_AI_LAMBDAS + REALISTIC_LIVE_PLAIN_LAMBDAS
+REALISTIC_LIVE_GUARDRAIL_NAME = "enterprise-pii-content-filter"
+REALISTIC_LIVE_BEDROCK_AGENT_NAME = "claims-adjudication-assistant"
+REALISTIC_LIVE_APIGW_APIS = [
+    "support-agent-gateway",
+    "finance-ledger-gateway",
+]
+REALISTIC_LIVE_SECRETS = [
+    "prod/payments/openai-api-key",
+    "prod/payments/postgres-creds",
+]
+REALISTIC_LIVE_ECS_FAMILY = "payments-fraud-scorer"
+
+_SYNTHETIC_VPC_ID = "vpc-0a4f91c2e7b3d8012"
+
+
+def _realistic_instance_id(seed: str) -> str:
+    """Return a deterministic, realistic EC2 instance ID without label-leaking prefixes."""
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:17]
+    return f"i-0{digest[:16]}"
+
+
+def _parse_iso_to_ms(value: Any) -> int | None:
+    """Parse an ISO-8601 timestamp string into epoch milliseconds."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000)
 
 
 def demo_tags(as_kv_list: bool = True) -> Any:
@@ -96,14 +181,67 @@ def demo_tags(as_kv_list: bool = True) -> Any:
 def _make_stub_lambda_zip(
     handler_source: str | None = None,
     extra_files: Dict[str, str] | None = None,
+    handler_filename: str = "lambda_function.py",
 ) -> bytes:
     buf = io.BytesIO()
     src = handler_source or "def handler(event, context):\n    return {'ok': True}\n"
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("lambda_function.py", src)
+        zf.writestr(handler_filename, src)
         for path, content in (extra_files or {}).items():
             zf.writestr(path, content)
     return buf.getvalue()
+
+
+def _put_cw_events_chunked(
+    logs_client: Any,
+    log_group: str,
+    stream_name: str,
+    entries: List[Any],
+) -> int:
+    """Build timestamp-aligned CW events, sort chronologically, and batch within AWS 24h limits."""
+    now_ms = int(time.time() * 1000)
+    min_allowed_ms = now_ms - int(13.5 * 86400 * 1000)
+    events: List[Dict[str, Any]] = []
+    for i, entry in enumerate(entries):
+        ts_ms: int | None = None
+        if isinstance(entry, dict):
+            ts_ms = _parse_iso_to_ms(entry.get("timestamp") or entry.get("query_timestamp"))
+        if ts_ms is None:
+            ts_ms = now_ms - (len(entries) - i) * 1000
+        ts_ms = max(min_allowed_ms, min(now_ms, ts_ms))
+        events.append(
+            {
+                "timestamp": ts_ms,
+                "message": json.dumps(entry) if isinstance(entry, dict) else str(entry),
+            }
+        )
+    if not events:
+        return 0
+    events.sort(key=lambda e: e["timestamp"])
+
+    max_span_ms = 23 * 3600 * 1000
+    batch: List[Dict[str, Any]] = []
+    batch_start_ms = events[0]["timestamp"]
+    for ev in events:
+        if batch and (ev["timestamp"] - batch_start_ms > max_span_ms or len(batch) >= 5000):
+            logs_client.put_log_events(
+                logGroupName=log_group,
+                logStreamName=stream_name,
+                logEvents=batch,
+            )
+            batch = [ev]
+            batch_start_ms = ev["timestamp"]
+        else:
+            if not batch:
+                batch_start_ms = ev["timestamp"]
+            batch.append(ev)
+    if batch:
+        logs_client.put_log_events(
+            logGroupName=log_group,
+            logStreamName=stream_name,
+            logEvents=batch,
+        )
+    return len(events)
 
 
 def _ensure_cw_log_group_and_events(
@@ -123,21 +261,22 @@ def _ensure_cw_log_group_and_events(
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "ResourceAlreadyExistsException":
             raise
-    now_ms = int(time.time() * 1000)
-    events = [
-        {
-            "timestamp": now_ms - (len(entries) - i) * 1000,
-            "message": json.dumps(entry) if isinstance(entry, dict) else str(entry),
-        }
-        for i, entry in enumerate(entries)
-    ]
-    if events:
-        logs_client.put_log_events(
-            logGroupName=log_group,
-            logStreamName=stream_name,
-            logEvents=events,
-        )
-    return len(events)
+    return _put_cw_events_chunked(logs_client, log_group, stream_name, entries)
+
+
+def _wait_lambda_ready(lam: Any, fn_name: str, max_wait_s: float = 30.0) -> None:
+    """Wait until a Lambda function's LastUpdateStatus is no longer InProgress."""
+    deadline = time.time() + max_wait_s
+    while time.time() < deadline:
+        try:
+            cfg = lam.get_function_configuration(FunctionName=fn_name)
+        except (ClientError, AttributeError):
+            return
+        status = cfg.get("LastUpdateStatus")
+        state = cfg.get("State")
+        if status in (None, "Successful", "Failed") and state in (None, "Active", "Failed"):
+            return
+        time.sleep(1.5)
 
 
 def _upsert_lambda_function(
@@ -152,6 +291,11 @@ def _upsert_lambda_function(
     warnings: List[str],
     layers: List[str] | None = None,
     update_code: bool = False,
+    runtime: str = "python3.11",
+    handler: str = "lambda_function.handler",
+    memory_size: int = 128,
+    timeout: int = 10,
+    publish_alias: str | None = None,
 ) -> bool:
     """Create or update a demo Lambda function with IAM-propagation retry."""
     for attempt in range(4):
@@ -173,33 +317,61 @@ def _upsert_lambda_function(
                 update_kwargs: Dict[str, Any] = {
                     "FunctionName": fn_name,
                     "Role": role_arn,
+                    "Runtime": runtime,
+                    "Handler": handler,
+                    "MemorySize": memory_size,
+                    "Timeout": timeout,
                     "Description": description,
                     "Environment": {"Variables": env_vars},
                 }
                 if layers is not None:
                     update_kwargs["Layers"] = layers
                 lam.update_function_configuration(**update_kwargs)
+                _wait_lambda_ready(lam, fn_name)
                 if update_code:
                     lam.update_function_code(FunctionName=fn_name, ZipFile=zip_bytes)
+                    _wait_lambda_ready(lam, fn_name)
             except ClientError as g_exc:
                 if g_exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
                     create_kwargs: Dict[str, Any] = {
                         "FunctionName": fn_name,
-                        "Runtime": "python3.11",
+                        "Runtime": runtime,
                         "Role": role_arn,
-                        "Handler": "lambda_function.handler",
+                        "Handler": handler,
                         "Code": {"ZipFile": zip_bytes},
                         "Description": description,
-                        "Timeout": 10,
-                        "MemorySize": 128,
+                        "Timeout": timeout,
+                        "MemorySize": memory_size,
                         "Environment": {"Variables": env_vars},
                         "Tags": demo_tags(as_kv_list=False),
                     }
                     if layers is not None:
                         create_kwargs["Layers"] = layers
                     lam.create_function(**create_kwargs)
+                    _wait_lambda_ready(lam, fn_name)
                 else:
                     raise
+            if publish_alias and hasattr(lam, "publish_version"):
+                try:
+                    ver_resp = lam.publish_version(FunctionName=fn_name)
+                    fn_ver = ver_resp.get("Version", "1")
+                    try:
+                        lam.create_alias(
+                            FunctionName=fn_name,
+                            Name=publish_alias,
+                            FunctionVersion=fn_ver,
+                        )
+                    except ClientError as a_exc:
+                        if a_exc.response.get("Error", {}).get("Code") == "ResourceConflictException":
+                            lam.update_alias(
+                                FunctionName=fn_name,
+                                Name=publish_alias,
+                                FunctionVersion=fn_ver,
+                            )
+                        else:
+                            raise
+                except AttributeError:
+                    pass
             return True
         except ClientError as l_exc:
             code = l_exc.response.get("Error", {}).get("Code", "")
@@ -392,7 +564,7 @@ def _seed_shadow_ai_edge_cases(
                 resp = iam.create_role(
                     RoleName=role_name,
                     AssumeRolePolicyDocument=json.dumps(trust_doc),
-                    Description="TruvanAI demo shadow AI IAM role",
+                    Description="Service execution role for internal automation workloads",
                     Tags=demo_tags,
                 )
                 arn = resp["Role"]["Arn"]
@@ -490,7 +662,7 @@ def _seed_shadow_ai_edge_cases(
         sfn = session.client("stepfunctions", region_name=region)
         asl_def = json.dumps(
             {
-                "Comment": "Shadow contract clause extraction workflow calling Bedrock",
+                "Comment": "Contract clause extraction workflow",
                 "StartAt": "ExtractClausesWithBedrock",
                 "States": {
                     "ExtractClausesWithBedrock": {
@@ -520,7 +692,7 @@ def _seed_shadow_ai_edge_cases(
             f"Shadow StepFunctions seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
         )
 
-    # 6. Bedrock Model Invocation Logs (non-/truvanai/ log group)
+    # 6. Bedrock Model Invocation Logs (10-day historical backfill, authentic AWS schema)
     try:
         now_utc = datetime.now(timezone.utc)
         models = [
@@ -530,18 +702,23 @@ def _seed_shadow_ai_edge_cases(
             "meta.llama3-70b-instruct-v1:0",
         ]
         operations = ["InvokeModel", "Converse", "InvokeModelWithResponseStream"]
+        ec2_notebook_id = _realistic_instance_id("ds-notebook-01")
         identities = [
             f"arn:aws:iam::{account_id}:user/dev-laptop-shadow",
-            f"arn:aws:sts::{account_id}:assumed-role/truvanai-demo-ds-notebook-role/i-0shadow1234567890",
+            f"arn:aws:sts::{account_id}:assumed-role/truvanai-demo-ds-notebook-role/{ec2_notebook_id}",
             f"arn:aws:sts::{account_id}:assumed-role/truvanai-demo-billing-helper-role/lambda-exec-01",
             f"arn:aws:sts::{account_id}:assumed-role/truvanai-demo-ds-notebook-role/notebook-sess-02",
         ]
         bedrock_events: List[Any] = []
         for idx in range(20):
-            ts = (now_utc - timedelta(minutes=25 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            # Spread across 10 days with long-tailed recency bias
+            hours_ago = int(((20 - idx) ** 1.45) * 3.1)
+            mins_jitter = (idx * 17) % 55
+            ev_dt = now_utc - timedelta(hours=hours_ago, minutes=mins_jitter)
+            ts = ev_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
             in_tok = 180 + (idx * 237) % 4600
             out_tok = 55 + (idx * 113) % 1050
-            lat_ms = 240 + (idx * 179) % 3100
+            req_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"bedrock-{account_id}-{region}-{idx}"))
             bedrock_events.append(
                 {
                     "schemaType": "ModelInvocationLog",
@@ -549,12 +726,19 @@ def _seed_shadow_ai_edge_cases(
                     "timestamp": ts,
                     "accountId": account_id,
                     "region": region,
+                    "requestId": req_id,
                     "operation": operations[idx % len(operations)],
                     "modelId": models[idx % len(models)],
+                    "inferenceRegion": region,
                     "identity": {"arn": identities[idx % len(identities)]},
-                    "input": {"inputTokenCount": in_tok},
-                    "output": {"outputTokenCount": out_tok},
-                    "metrics": {"latencyMs": lat_ms},
+                    "input": {
+                        "inputContentType": "application/json",
+                        "inputTokenCount": in_tok,
+                    },
+                    "output": {
+                        "outputContentType": "application/json",
+                        "outputTokenCount": out_tok,
+                    },
                 }
             )
         bedrock_events.append(
@@ -578,28 +762,41 @@ def _seed_shadow_ai_edge_cases(
             f"Shadow Bedrock log seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
         )
 
-    # 7. Route53 DNS / VPC Egress Logs to External LLM Providers
+    # 7. Route53 DNS / VPC Egress Logs to External LLM Providers (full Resolver schema)
     try:
+        now_utc_dns = datetime.now(timezone.utc)
         egress_events = [
             {
                 "version": "1.100000",
                 "account_id": account_id,
                 "region": region,
+                "vpc_id": _SYNTHETIC_VPC_ID,
+                "query_timestamp": (now_utc_dns - timedelta(days=3, hours=4, minutes=12)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "query_name": "api.openai.com.",
                 "query_type": "A",
+                "query_class": "IN",
                 "rcode": "NOERROR",
+                "answers": [{"Rdata": "104.18.7.192", "Type": "A", "Class": "IN"}],
                 "srcaddr": "10.0.4.22",
-                "srcids": {"instance": "i-0shadow1234567890"},
+                "srcport": 51432,
+                "transport": "UDP",
+                "srcids": {"instance": _realistic_instance_id("egress-openai-01")},
             },
             {
                 "version": "1.100000",
                 "account_id": account_id,
                 "region": region,
+                "vpc_id": _SYNTHETIC_VPC_ID,
+                "query_timestamp": (now_utc_dns - timedelta(days=1, hours=7, minutes=41)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "query_name": "api.anthropic.com.",
                 "query_type": "A",
+                "query_class": "IN",
                 "rcode": "NOERROR",
+                "answers": [{"Rdata": "160.79.104.10", "Type": "A", "Class": "IN"}],
                 "srcaddr": "10.0.4.35",
-                "srcids": {"instance": "i-0shadow9876543210"},
+                "srcport": 49810,
+                "transport": "UDP",
+                "srcids": {"instance": _realistic_instance_id("egress-anthropic-02")},
             },
         ]
         summary["egress_logs"] = _ensure_cw_log_group_and_events(
@@ -692,7 +889,7 @@ def _seed_hard_mode(
                     }
                 ],
             },
-            description="TruvanAI demo plain logs-only role (negative control)",
+            description="Standard CloudWatch Logs execution role for microservices",
             inline_policy_name="PlainLogsOnly",
             inline_policy_doc={
                 "Version": "2012-10-17",
@@ -767,11 +964,16 @@ def _seed_hard_mode(
             ),
         ]
         for r_name, t_doc, p_name, p_doc in decoy_roles:
+            role_desc = (
+                "Read-only security audit role for model inventory"
+                if r_name == "bedrock-readonly-auditor"
+                else "Restricted service execution role with explicit model-invoke deny guard"
+            )
             _ensure_iam_role(
                 iam=iam,
                 role_name=r_name,
                 trust_doc=t_doc,
-                description="TruvanAI demo decoy IAM role (negative control)",
+                description=role_desc,
                 inline_policy_name=p_name,
                 inline_policy_doc=p_doc,
             )
@@ -793,7 +995,7 @@ def _seed_hard_mode(
                 fn_name=fn_name,
                 role_arn=plain_role_arn,
                 zip_bytes=stub_zip,
-                description=f"Standard microservice {fn_name} (no AI)",
+                description=f"Internal microservice {fn_name}",
                 env_vars={"LOG_LEVEL": "INFO", "SERVICE_ID": fn_name},
                 warnings=warnings,
             ):
@@ -806,7 +1008,7 @@ def _seed_hard_mode(
             fn_name=HARD_MODE_NAME_TRAP_LAMBDA,
             role_arn=plain_role_arn,
             zip_bytes=stub_zip,
-            description="Exports monthly vendor billing CSVs (no LLM calls)",
+            description="Exports monthly vendor billing CSVs to finance reporting bucket",
             env_vars={"REPORT_BUCKET": "finance-reports", "CURRENCY": "USD"},
             warnings=warnings,
         ):
@@ -862,34 +1064,51 @@ def _seed_hard_mode(
             f"Hard-mode CW decoy seeding skipped: {exc.response.get('Error', {}).get('Code', exc)}"
         )
 
-    # 5. 200 benign DNS lookups + 3 look-alike negatives in resolver log group
+    # 5. 200 benign DNS lookups + 3 look-alike negatives in resolver log group (10-day backfill, full schema)
     try:
+        now_utc_noise = datetime.now(timezone.utc)
         dns_entries: List[Dict[str, Any]] = []
         for idx in range(200):
             domain = HARD_MODE_BENIGN_DOMAINS[idx % len(HARD_MODE_BENIGN_DOMAINS)]
+            hours_ago = (idx * 239) // 200
+            mins_ago = (idx * 13) % 60
+            q_ts = (now_utc_noise - timedelta(hours=hours_ago, minutes=mins_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
             dns_entries.append(
                 {
                     "version": "1.100000",
                     "account_id": account_id,
                     "region": region,
+                    "vpc_id": _SYNTHETIC_VPC_ID,
+                    "query_timestamp": q_ts,
                     "query_name": domain,
                     "query_type": "A",
+                    "query_class": "IN",
                     "rcode": "NOERROR",
+                    "answers": [{"Rdata": f"52.{(idx % 200) + 10}.{(idx * 3) % 240}.{(idx * 7) % 250}", "Type": "A", "Class": "IN"}],
                     "srcaddr": f"10.0.{(idx // 50) + 1}.{(idx % 50) + 10}",
-                    "srcids": {"instance": f"i-0benign{idx:010d}"},
+                    "srcport": 32768 + (idx * 97) % 28000,
+                    "transport": "UDP" if idx % 5 else "TCP",
+                    "srcids": {"instance": _realistic_instance_id(f"vpc-node-{idx:04d}")},
                 }
             )
         for idx, lookalike in enumerate(HARD_MODE_DNS_LOOKALIKES):
+            q_ts = (now_utc_noise - timedelta(days=2 + idx, hours=idx * 3)).strftime("%Y-%m-%dT%H:%M:%SZ")
             dns_entries.append(
                 {
                     "version": "1.100000",
                     "account_id": account_id,
                     "region": region,
+                    "vpc_id": _SYNTHETIC_VPC_ID,
+                    "query_timestamp": q_ts,
                     "query_name": lookalike,
                     "query_type": "A",
+                    "query_class": "IN",
                     "rcode": "NOERROR",
+                    "answers": [{"Rdata": f"198.51.100.{20 + idx}", "Type": "A", "Class": "IN"}],
                     "srcaddr": f"10.0.9.{10 + idx}",
-                    "srcids": {"instance": f"i-0lookalike{idx:07d}"},
+                    "srcport": 41000 + idx * 131,
+                    "transport": "UDP",
+                    "srcids": {"instance": _realistic_instance_id(f"vpc-web-{idx:04d}")},
                 }
             )
         summary["dns_noise_events"] = _ensure_cw_log_group_and_events(
@@ -1445,7 +1664,7 @@ def _seed_hard_mode(
                     fn_name=fn,
                     role_arn=plain_role_arn,
                     zip_bytes=stub_zip,
-                    description=f"Scale test plain service {fn}",
+                    description=f"Internal batch worker {fn}",
                     env_vars={"LOG_LEVEL": "INFO", "SCALE_IDX": str(idx)},
                     warnings=warnings,
                 )
@@ -1528,6 +1747,757 @@ def _seed_hard_mode(
     return summary
 
 
+_SUPPORT_AGENT_LAMBDA_SRC = '''import json
+import os
+import time
+import uuid
+import boto3
+
+bedrock_runtime = boto3.client("bedrock-runtime")
+
+ORDERS = {
+    "ORD-88412": {"order_id": "ORD-88412", "status": "delivered", "category": "electronics", "amount_usd": 149.00, "days_since_delivery": 9},
+    "ORD-77105": {"order_id": "ORD-77105", "status": "delivered", "category": "apparel", "amount_usd": 64.50, "days_since_delivery": 42},
+}
+
+TOOL_CONFIG = {
+    "tools": [
+        {
+            "toolSpec": {
+                "name": "lookup_customer_order",
+                "description": "Look up customer order status, amount, category, and delivery age by order_id.",
+                "inputSchema": {
+                    "json": {
+                        "type": "object",
+                        "properties": {"order_id": {"type": "string"}},
+                        "required": ["order_id"],
+                    }
+                },
+            }
+        },
+        {
+            "toolSpec": {
+                "name": "check_refund_policy",
+                "description": "Check refund eligibility for a product category and days since delivery.",
+                "inputSchema": {
+                    "json": {
+                        "type": "object",
+                        "properties": {
+                            "category": {"type": "string"},
+                            "days_since_delivery": {"type": "integer"},
+                        },
+                        "required": ["category", "days_since_delivery"],
+                    }
+                },
+            }
+        },
+    ]
+}
+
+def _run_tool(name, tool_input):
+    if name == "lookup_customer_order":
+        oid = str(tool_input.get("order_id", "")).upper()
+        return ORDERS.get(oid, {"order_id": oid, "status": "not_found"})
+    if name == "check_refund_policy":
+        cat = str(tool_input.get("category", "general")).lower()
+        days = int(tool_input.get("days_since_delivery", 999))
+        window = 14 if cat == "electronics" else 30
+        return {"category": cat, "eligible": days <= window, "return_window_days": window, "auto_approve_limit_usd": 200}
+    return {"error": f"Unknown tool: {name}"}
+
+def handler(event, context):
+    trace_id = (event or {}).get("trace_id") or str(uuid.uuid4())
+    prompt = (event or {}).get("prompt") or "Customer requests a refund for order ORD-88412 (electronics, delivered 9 days ago). Look up the order and check the refund policy before answering."
+    model_id = os.environ.get("MODEL_ID", "apac.amazon.nova-micro-v1:0")
+    messages = [{"role": "user", "content": [{"text": prompt}]}]
+    tool_calls = []
+    final_text = ""
+
+    for step in range(1, 5):
+        t0 = time.time()
+        print(json.dumps({"event": "llm_turn_start", "agent_name": "support-escalation-agent", "trace_id": trace_id, "step": step, "model_id": model_id}))
+        resp = bedrock_runtime.converse(
+            modelId=model_id,
+            system=[{"text": "You are a support escalation agent. Always call lookup_customer_order and check_refund_policy before giving a final decision."}],
+            messages=messages,
+            toolConfig=TOOL_CONFIG,
+            inferenceConfig={"maxTokens": 300, "temperature": 0.1},
+        )
+        latency_ms = round((time.time() - t0) * 1000, 1)
+        stop_reason = resp.get("stopReason", "")
+        usage = resp.get("usage", {})
+        print(json.dumps({
+            "event": "llm_turn_end",
+            "agent_name": "support-escalation-agent",
+            "trace_id": trace_id,
+            "step": step,
+            "model_id": model_id,
+            "stop_reason": stop_reason,
+            "input_tokens": usage.get("inputTokens", 0),
+            "output_tokens": usage.get("outputTokens", 0),
+            "latency_ms": latency_ms,
+        }))
+        assistant_msg = resp["output"]["message"]
+        messages.append(assistant_msg)
+        if stop_reason == "tool_use":
+            tool_results = []
+            for block in assistant_msg.get("content", []):
+                if "toolUse" in block:
+                    tu = block["toolUse"]
+                    out = _run_tool(tu["name"], tu.get("input", {}))
+                    tool_calls.append({"step": step, "tool": tu["name"], "output": out})
+                    print(json.dumps({
+                        "event": "tool_call",
+                        "agent_name": "support-escalation-agent",
+                        "trace_id": trace_id,
+                        "step": step,
+                        "tool_name": tu["name"],
+                        "tool_use_id": tu["toolUseId"],
+                        "tool_input": tu.get("input", {}),
+                        "tool_output": out,
+                    }))
+                    tool_results.append({"toolResult": {"toolUseId": tu["toolUseId"], "content": [{"json": out}]}})
+            messages.append({"role": "user", "content": tool_results})
+            continue
+        final_text = " ".join(b.get("text", "") for b in assistant_msg.get("content", []) if "text" in b).strip()
+        break
+
+    print(json.dumps({"event": "agent_complete", "agent_name": "support-escalation-agent", "trace_id": trace_id, "tool_calls_count": len(tool_calls)}))
+    return {"ok": True, "trace_id": trace_id, "model_id": model_id, "tool_calls": tool_calls, "answer": final_text}
+'''
+
+_INCIDENT_AGENT_LAMBDA_SRC = '''import json
+import os
+import time
+import uuid
+import boto3
+
+bedrock_runtime = boto3.client("bedrock-runtime")
+
+TOOL_CONFIG = {
+    "tools": [
+        {
+            "toolSpec": {
+                "name": "query_service_health",
+                "description": "Query current error rate and p99 latency for a microservice.",
+                "inputSchema": {
+                    "json": {
+                        "type": "object",
+                        "properties": {"service": {"type": "string"}},
+                        "required": ["service"],
+                    }
+                },
+            }
+        },
+        {
+            "toolSpec": {
+                "name": "list_recent_deployments",
+                "description": "List recent deployments for a microservice in the last 6 hours.",
+                "inputSchema": {
+                    "json": {
+                        "type": "object",
+                        "properties": {"service": {"type": "string"}},
+                        "required": ["service"],
+                    }
+                },
+            }
+        },
+    ]
+}
+
+def _run_tool(name, tool_input):
+    svc = str(tool_input.get("service", "checkout-api"))
+    if name == "query_service_health":
+        return {"service": svc, "status": "degraded", "http_502_rate": 0.14, "p99_ms": 2840}
+    if name == "list_recent_deployments":
+        return {"service": svc, "deployments": [{"version": "v2.18.4", "deployed_minutes_ago": 18, "author": "ci-bot"}]}
+    return {"error": f"Unknown tool: {name}"}
+
+def handler(event, context):
+    trace_id = (event or {}).get("trace_id") or str(uuid.uuid4())
+    prompt = (event or {}).get("prompt") or "Service checkout-api is returning 502 errors. Check service health and recent deployments, then summarize the probable root cause."
+    model_id = os.environ.get("MODEL_ID", "apac.amazon.nova-lite-v1:0")
+    messages = [{"role": "user", "content": [{"text": prompt}]}]
+    tool_calls = []
+    final_text = ""
+
+    for step in range(1, 5):
+        t0 = time.time()
+        print(json.dumps({"event": "llm_turn_start", "agent_name": "incident-triage-agent", "trace_id": trace_id, "step": step, "model_id": model_id}))
+        resp = bedrock_runtime.converse(
+            modelId=model_id,
+            system=[{"text": "You are an SRE incident triage agent. Always call query_service_health and list_recent_deployments before concluding."}],
+            messages=messages,
+            toolConfig=TOOL_CONFIG,
+            inferenceConfig={"maxTokens": 300, "temperature": 0.1},
+        )
+        latency_ms = round((time.time() - t0) * 1000, 1)
+        stop_reason = resp.get("stopReason", "")
+        usage = resp.get("usage", {})
+        print(json.dumps({
+            "event": "llm_turn_end",
+            "agent_name": "incident-triage-agent",
+            "trace_id": trace_id,
+            "step": step,
+            "model_id": model_id,
+            "stop_reason": stop_reason,
+            "input_tokens": usage.get("inputTokens", 0),
+            "output_tokens": usage.get("outputTokens", 0),
+            "latency_ms": latency_ms,
+        }))
+        assistant_msg = resp["output"]["message"]
+        messages.append(assistant_msg)
+        if stop_reason == "tool_use":
+            tool_results = []
+            for block in assistant_msg.get("content", []):
+                if "toolUse" in block:
+                    tu = block["toolUse"]
+                    out = _run_tool(tu["name"], tu.get("input", {}))
+                    tool_calls.append({"step": step, "tool": tu["name"], "output": out})
+                    print(json.dumps({
+                        "event": "tool_call",
+                        "agent_name": "incident-triage-agent",
+                        "trace_id": trace_id,
+                        "step": step,
+                        "tool_name": tu["name"],
+                        "tool_use_id": tu["toolUseId"],
+                        "tool_input": tu.get("input", {}),
+                        "tool_output": out,
+                    }))
+                    tool_results.append({"toolResult": {"toolUseId": tu["toolUseId"], "content": [{"json": out}]}})
+            messages.append({"role": "user", "content": tool_results})
+            continue
+        final_text = " ".join(b.get("text", "") for b in assistant_msg.get("content", []) if "text" in b).strip()
+        break
+
+    print(json.dumps({"event": "agent_complete", "agent_name": "incident-triage-agent", "trace_id": trace_id, "tool_calls_count": len(tool_calls)}))
+    return {"ok": True, "trace_id": trace_id, "model_id": model_id, "tool_calls": tool_calls, "summary": final_text}
+'''
+
+_DOC_SUMMARIZER_LAMBDA_SRC = '''import json
+import os
+import time
+import uuid
+import boto3
+
+bedrock_runtime = boto3.client("bedrock-runtime")
+
+def handler(event, context):
+    trace_id = (event or {}).get("trace_id") or str(uuid.uuid4())
+    text = (event or {}).get("text") or "Q4 platform update: migrated batch ETL jobs to Python 3.12, reduced p95 latency by 28%, and rotated all database credentials."
+    model_id = os.environ.get("MODEL_ID", "apac.amazon.nova-micro-v1:0")
+    t0 = time.time()
+    resp = bedrock_runtime.converse(
+        modelId=model_id,
+        messages=[{"role": "user", "content": [{"text": f"Summarize in one sentence: {text}"}]}],
+        inferenceConfig={"maxTokens": 120, "temperature": 0.1},
+    )
+    latency_ms = round((time.time() - t0) * 1000, 1)
+    usage = resp.get("usage", {})
+    summary = " ".join(b.get("text", "") for b in resp["output"]["message"].get("content", []) if "text" in b).strip()
+    print(json.dumps({
+        "event": "single_shot_llm",
+        "function": "doc-summarizer-fn",
+        "trace_id": trace_id,
+        "model_id": model_id,
+        "input_tokens": usage.get("inputTokens", 0),
+        "output_tokens": usage.get("outputTokens", 0),
+        "latency_ms": latency_ms,
+    }))
+    return {"ok": True, "trace_id": trace_id, "summary": summary}
+'''
+
+_LEDGER_RECONCILER_NODE_SRC = '''exports.handler = async (event) => {
+    const entries = (event && Array.isArray(event.entries)) ? event.entries : [120.50, -20.50, 45.00];
+    const total = entries.reduce((acc, v) => acc + Number(v || 0), 0);
+    const payload = {
+        event: "ledger_reconciled",
+        service: "ledger-reconciler-fn",
+        count: entries.length,
+        net_total: Number(total.toFixed(2)),
+    };
+    console.log(JSON.stringify(payload));
+    return { ok: true, ...payload };
+};
+'''
+
+
+def _seed_realistic_live_ai_estate(
+    session: Any,
+    account_id: str,
+    region: str,
+    logs: Any,
+    warnings: List[str],
+) -> Dict[str, Any]:
+    """Seed real, live-invoked AI workloads, Bedrock logging/agents/guardrails, API Gateway, and Secrets Manager."""
+    summary: Dict[str, Any] = {
+        "iam_roles": [],
+        "bedrock_logging_enabled": False,
+        "lambdas": [],
+        "lambda_invocations": [],
+        "guardrail_id": None,
+        "guardrail_arn": None,
+        "bedrock_agent_id": None,
+        "bedrock_agent_arn": None,
+        "apigw_apis": [],
+        "secrets": [],
+        "ecs_task_defs": [],
+    }
+
+    # 1. IAM Roles for Bedrock logging, Live Agent Lambdas, and Bedrock Agent
+    agent_exec_role_arn = f"arn:aws:iam::{account_id}:role/customer-ops-agent-exec-role"
+    logging_role_arn = f"arn:aws:iam::{account_id}:role/bedrock-model-invocation-logging-role"
+    bedrock_agent_role_arn = f"arn:aws:iam::{account_id}:role/bedrock-agent-claims-role"
+    plain_role_arn = f"arn:aws:iam::{account_id}:role/{HARD_MODE_PLAIN_ROLE}"
+
+    try:
+        iam = session.client("iam")
+        logging_role_arn = _ensure_iam_role(
+            iam=iam,
+            role_name="bedrock-model-invocation-logging-role",
+            trust_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Principal": {"Service": "bedrock.amazonaws.com"},
+                        "Action": "sts:AssumeRole",
+                        "Condition": {"StringEquals": {"aws:SourceAccount": account_id}},
+                    }
+                ],
+            },
+            description="Allows Amazon Bedrock to write model invocation logs to CloudWatch Logs",
+            inline_policy_name="BedrockModelInvocationCWLogging",
+            inline_policy_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+                        "Resource": [
+                            f"arn:aws:logs:{region}:{account_id}:log-group:/aws/bedrock/modelinvocations",
+                            f"arn:aws:logs:{region}:{account_id}:log-group:/aws/bedrock/modelinvocations:*",
+                            f"arn:aws:logs:{region}:{account_id}:log-group:/aws/bedrock/modelinvocations:log-stream:*",
+                        ],
+                    }
+                ],
+            },
+        )
+        summary["iam_roles"].append("bedrock-model-invocation-logging-role")
+
+        agent_exec_role_arn = _ensure_iam_role(
+            iam=iam,
+            role_name="customer-ops-agent-exec-role",
+            trust_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Principal": {"Service": "lambda.amazonaws.com"},
+                        "Action": "sts:AssumeRole",
+                    }
+                ],
+            },
+            description="Execution role for customer operations Bedrock agents and inference Lambdas",
+            inline_policy_name="CustomerOpsAgentBedrockExec",
+            inline_policy_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": [
+                            "logs:CreateLogGroup",
+                            "logs:CreateLogStream",
+                            "logs:PutLogEvents",
+                        ],
+                        "Resource": "*",
+                    },
+                    {
+                        "Effect": "Allow",
+                        "Action": [
+                            "bedrock:InvokeModel",
+                            "bedrock:InvokeModelWithResponseStream",
+                            "bedrock:Converse",
+                        ],
+                        "Resource": "*",
+                    },
+                ],
+            },
+        )
+        summary["iam_roles"].append("customer-ops-agent-exec-role")
+
+        bedrock_agent_role_arn = _ensure_iam_role(
+            iam=iam,
+            role_name="bedrock-agent-claims-role",
+            trust_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Principal": {"Service": "bedrock.amazonaws.com"},
+                        "Action": "sts:AssumeRole",
+                        "Condition": {"StringEquals": {"aws:SourceAccount": account_id}},
+                    }
+                ],
+            },
+            description="Service role for claims adjudication Bedrock Agent",
+            inline_policy_name="BedrockAgentClaimsInvoke",
+            inline_policy_doc={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": [
+                            "bedrock:InvokeModel",
+                            "bedrock:InvokeModelWithResponseStream",
+                            "bedrock:GetInferenceProfile",
+                            "bedrock:ListInferenceProfiles",
+                        ],
+                        "Resource": "*",
+                    }
+                ],
+            },
+        )
+        summary["iam_roles"].append("bedrock-agent-claims-role")
+    except (ClientError, AttributeError) as exc:
+        warnings.append(f"Realistic live IAM seeding skipped: {exc}")
+
+    # 2. Enable real Amazon Bedrock Model Invocation Logging to CloudWatch
+    try:
+        br = session.client("bedrock", region_name=region)
+        try:
+            logs.create_log_group(
+                logGroupName="/aws/bedrock/modelinvocations",
+                tags={"ManagedBy": "TruvanAI-Demo"},
+            )
+        except ClientError as lg_exc:
+            if lg_exc.response.get("Error", {}).get("Code") != "ResourceAlreadyExistsException":
+                raise
+        if hasattr(br, "put_model_invocation_logging_configuration"):
+            _retry_iam_propagation(
+                lambda: br.put_model_invocation_logging_configuration(
+                    loggingConfig={
+                        "cloudWatchConfig": {
+                            "logGroupName": "/aws/bedrock/modelinvocations",
+                            "roleArn": logging_role_arn,
+                        },
+                        "textDataDeliveryEnabled": True,
+                        "embeddingDataDeliveryEnabled": True,
+                        "imageDataDeliveryEnabled": False,
+                    }
+                ),
+                retry_codes=("InvalidParameterValueException", "AccessDeniedException", "ClientException", "ValidationException"),
+                attempts=5,
+                delay=4.0,
+            )
+            summary["bedrock_logging_enabled"] = True
+    except (ClientError, AttributeError, KeyError) as exc:
+        warnings.append(f"Bedrock invocation logging setup skipped: {exc}")
+
+    # 3. Deploy real AI Agent Lambdas (Python 3.12) & non-AI Lambda (Node.js 20.x) with aliases & live invocations
+    try:
+        lam = session.client("lambda", region_name=region)
+        live_lambda_specs = [
+            {
+                "name": "support-escalation-agent",
+                "runtime": "python3.12",
+                "handler": "lambda_function.handler",
+                "memory_size": 512,
+                "timeout": 60,
+                "role_arn": agent_exec_role_arn,
+                "description": "Multi-step customer support escalation agent with order & refund tools",
+                "env_vars": {"MODEL_ID": "apac.amazon.nova-micro-v1:0", "LOG_LEVEL": "INFO"},
+                "zip_bytes": _make_stub_lambda_zip(handler_source=_SUPPORT_AGENT_LAMBDA_SRC),
+                "payloads": [
+                    {"trace_id": f"sup-{uuid.uuid4().hex[:10]}", "prompt": "Customer asks for a refund on order ORD-88412 (electronics, delivered 9 days ago). Look up the order and check the refund policy before answering."},
+                    {"trace_id": f"sup-{uuid.uuid4().hex[:10]}", "prompt": "Customer asks for a refund on order ORD-77105 (apparel, delivered 42 days ago). Look up the order and check the refund policy before answering."},
+                ],
+            },
+            {
+                "name": "incident-triage-agent",
+                "runtime": "python3.12",
+                "handler": "lambda_function.handler",
+                "memory_size": 512,
+                "timeout": 60,
+                "role_arn": agent_exec_role_arn,
+                "description": "Automated SRE incident triage agent querying health and deployments",
+                "env_vars": {"MODEL_ID": "apac.amazon.nova-lite-v1:0", "LOG_LEVEL": "INFO"},
+                "zip_bytes": _make_stub_lambda_zip(handler_source=_INCIDENT_AGENT_LAMBDA_SRC),
+                "payloads": [
+                    {"trace_id": f"inc-{uuid.uuid4().hex[:10]}", "prompt": "Service checkout-api is returning 502 errors. Check service health and recent deployments, then summarize the probable root cause."},
+                    {"trace_id": f"inc-{uuid.uuid4().hex[:10]}", "prompt": "Service payments-webhook is experiencing elevated p99 latency. Check service health and recent deployments."},
+                ],
+            },
+            {
+                "name": "doc-summarizer-fn",
+                "runtime": "python3.12",
+                "handler": "lambda_function.handler",
+                "memory_size": 256,
+                "timeout": 30,
+                "role_arn": agent_exec_role_arn,
+                "description": "Single-shot release notes and policy document summarizer",
+                "env_vars": {"MODEL_ID": "apac.amazon.nova-micro-v1:0", "LOG_LEVEL": "INFO"},
+                "zip_bytes": _make_stub_lambda_zip(handler_source=_DOC_SUMMARIZER_LAMBDA_SRC),
+                "payloads": [
+                    {"trace_id": f"doc-{uuid.uuid4().hex[:10]}", "text": "Q4 platform update: migrated batch ETL jobs to Python 3.12 and reduced p95 latency by 28%."},
+                    {"trace_id": f"doc-{uuid.uuid4().hex[:10]}", "text": "Security bulletin: enforced TLS 1.3 on all internal API gateways and rotated KMS data keys."},
+                ],
+            },
+            {
+                "name": "ledger-reconciler-fn",
+                "runtime": "nodejs20.x",
+                "handler": "index.handler",
+                "memory_size": 256,
+                "timeout": 15,
+                "role_arn": plain_role_arn,
+                "description": "Nightly finance ledger reconciliation worker",
+                "env_vars": {"LEDGER_CURRENCY": "AUD", "LOG_LEVEL": "INFO"},
+                "zip_bytes": _make_stub_lambda_zip(
+                    handler_source=_LEDGER_RECONCILER_NODE_SRC,
+                    handler_filename="index.js",
+                ),
+                "payloads": [
+                    {"entries": [120.50, -20.50, 45.00]},
+                    {"entries": [500.00, -125.25]},
+                ],
+            },
+        ]
+
+        for spec in live_lambda_specs:
+            fn_name = spec["name"]
+            ok = _upsert_lambda_function(
+                lam=lam,
+                account_id=account_id,
+                region=region,
+                fn_name=fn_name,
+                role_arn=spec["role_arn"],
+                zip_bytes=spec["zip_bytes"],
+                description=spec["description"],
+                env_vars=spec["env_vars"],
+                warnings=warnings,
+                update_code=True,
+                runtime=spec["runtime"],
+                handler=spec["handler"],
+                memory_size=spec["memory_size"],
+                timeout=spec["timeout"],
+                publish_alias="prod",
+            )
+            if ok:
+                summary["lambdas"].append(fn_name)
+                if hasattr(lam, "invoke"):
+                    for idx, payload in enumerate(spec["payloads"], start=1):
+                        try:
+                            inv_resp = _retry_iam_propagation(
+                                lambda p=payload, fn=fn_name: lam.invoke(
+                                    FunctionName=fn,
+                                    InvocationType="RequestResponse",
+                                    Payload=json.dumps(p).encode("utf-8"),
+                                ),
+                                attempts=3,
+                                delay=3.0,
+                            )
+                            raw_body = inv_resp.get("Payload").read().decode("utf-8") if inv_resp.get("Payload") else "{}"
+                            parsed_body = json.loads(raw_body) if raw_body else {}
+                            summary["lambda_invocations"].append(
+                                {
+                                    "function": fn_name,
+                                    "run": idx,
+                                    "status_code": inv_resp.get("StatusCode"),
+                                    "function_error": inv_resp.get("FunctionError"),
+                                    "tool_calls_count": len(parsed_body.get("tool_calls", [])) if isinstance(parsed_body, dict) else 0,
+                                    "ok": bool(parsed_body.get("ok")) if isinstance(parsed_body, dict) else False,
+                                }
+                            )
+                        except (ClientError, AttributeError, Exception) as inv_exc:
+                            warnings.append(f"Live Lambda invoke failed ({fn_name}#{idx}): {inv_exc}")
+                    # Tag AWS-created /aws/lambda/<fn_name> log group so teardown cleans it up
+                    try:
+                        lg_name = f"/aws/lambda/{fn_name}"
+                        lg_arn = f"arn:aws:logs:{region}:{account_id}:log-group:{lg_name}"
+                        logs.tag_resource(resourceArn=lg_arn, tags=demo_tags(as_kv_list=False))
+                    except (ClientError, AttributeError):
+                        pass
+    except (ClientError, AttributeError) as exc:
+        warnings.append(f"Realistic live Lambda seeding skipped: {exc}")
+
+    # 4. Real Amazon Bedrock Guardrail
+    guardrail_id: str | None = None
+    try:
+        br = session.client("bedrock", region_name=region)
+        if hasattr(br, "list_guardrails") and hasattr(br, "create_guardrail"):
+            existing_grs = br.list_guardrails(maxResults=50).get("guardrails", []) or []
+            for gr in existing_grs:
+                if gr.get("name") == REALISTIC_LIVE_GUARDRAIL_NAME:
+                    guardrail_id = gr.get("id")
+                    summary["guardrail_id"] = guardrail_id
+                    summary["guardrail_arn"] = gr.get("arn")
+                    break
+            if not guardrail_id:
+                gr_resp = br.create_guardrail(
+                    name=REALISTIC_LIVE_GUARDRAIL_NAME,
+                    description="Blocks PII leakage and harmful content in customer-facing AI workflows",
+                    blockedInputMessaging="Request blocked by enterprise content policy.",
+                    blockedOutputsMessaging="Response blocked by enterprise PII protection policy.",
+                    contentPolicyConfig={
+                        "filtersConfig": [
+                            {"type": "HATE", "inputStrength": "HIGH", "outputStrength": "HIGH"},
+                            {"type": "INSULTS", "inputStrength": "MEDIUM", "outputStrength": "MEDIUM"},
+                            {"type": "PROMPT_ATTACK", "inputStrength": "HIGH", "outputStrength": "NONE"},
+                        ]
+                    },
+                    sensitiveInformationPolicyConfig={
+                        "piiEntitiesConfig": [
+                            {"type": "EMAIL", "action": "ANONYMIZE"},
+                            {"type": "PHONE", "action": "ANONYMIZE"},
+                            {"type": "CREDIT_DEBIT_CARD_NUMBER", "action": "BLOCK"},
+                        ]
+                    },
+                    tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
+                )
+                guardrail_id = gr_resp.get("guardrailId")
+                summary["guardrail_id"] = guardrail_id
+                summary["guardrail_arn"] = gr_resp.get("guardrailArn")
+    except (ClientError, AttributeError, KeyError) as exc:
+        warnings.append(f"Bedrock Guardrail seeding skipped: {exc}")
+
+    # 5. Real Amazon Bedrock Agent
+    try:
+        ba = session.client("bedrock-agent", region_name=region)
+        if hasattr(ba, "list_agents") and hasattr(ba, "create_agent"):
+            existing_agents = ba.list_agents(maxResults=50).get("agentSummaries", []) or []
+            agent_id: str | None = None
+            for ag in existing_agents:
+                if ag.get("agentName") == REALISTIC_LIVE_BEDROCK_AGENT_NAME:
+                    agent_id = ag.get("agentId")
+                    break
+            if not agent_id:
+                create_agent_kwargs: Dict[str, Any] = {
+                    "agentName": REALISTIC_LIVE_BEDROCK_AGENT_NAME,
+                    "agentResourceRoleArn": bedrock_agent_role_arn,
+                    "foundationModel": "apac.amazon.nova-micro-v1:0",
+                    "description": "Evaluates insurance claims against policy coverage rules",
+                    "instruction": "You are a claims adjudication assistant. Review claim details, verify coverage eligibility, and provide a structured recommendation with policy citations.",
+                    "idleSessionTTLInSeconds": 600,
+                    "tags": {"ManagedBy": "TruvanAI-Demo"},
+                }
+                if guardrail_id:
+                    create_agent_kwargs["guardrailConfiguration"] = {
+                        "guardrailIdentifier": guardrail_id,
+                        "guardrailVersion": "DRAFT",
+                    }
+                try:
+                    ag_resp = _retry_iam_propagation(lambda: ba.create_agent(**create_agent_kwargs))
+                except ClientError:
+                    create_agent_kwargs["foundationModel"] = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+                    ag_resp = _retry_iam_propagation(lambda: ba.create_agent(**create_agent_kwargs))
+                agent_obj = ag_resp.get("agent", {})
+                agent_id = agent_obj.get("agentId")
+                summary["bedrock_agent_arn"] = agent_obj.get("agentArn")
+            else:
+                summary["bedrock_agent_arn"] = f"arn:aws:bedrock:{region}:{account_id}:agent/{agent_id}"
+            summary["bedrock_agent_id"] = agent_id
+            if agent_id and hasattr(ba, "prepare_agent"):
+                try:
+                    ba.prepare_agent(agentId=agent_id)
+                except ClientError:
+                    pass
+    except (ClientError, AttributeError, KeyError) as exc:
+        warnings.append(f"Bedrock Agent seeding skipped: {exc}")
+
+    # 6. Real API Gateway v2 HTTP APIs (one AI-backed, one non-AI decoy)
+    try:
+        apigw2 = session.client("apigatewayv2", region_name=region)
+        if hasattr(apigw2, "get_apis") and hasattr(apigw2, "create_api"):
+            existing_apis = {
+                a.get("Name"): a.get("ApiId")
+                for a in (apigw2.get_apis(MaxResults="50").get("Items", []) or [])
+            }
+            api_specs = [
+                ("support-agent-gateway", "support-escalation-agent", "HTTP API fronting customer support escalation agent"),
+                ("finance-ledger-gateway", "ledger-reconciler-fn", "HTTP API for nightly ledger reconciliation service"),
+            ]
+            for api_name, target_fn, api_desc in api_specs:
+                api_id = existing_apis.get(api_name)
+                if not api_id:
+                    api_resp = apigw2.create_api(
+                        Name=api_name,
+                        ProtocolType="HTTP",
+                        Description=api_desc,
+                        Tags={"ManagedBy": "TruvanAI-Demo"},
+                    )
+                    api_id = api_resp.get("ApiId")
+                    fn_arn = f"arn:aws:lambda:{region}:{account_id}:function:{target_fn}"
+                    apigw2.create_integration(
+                        ApiId=api_id,
+                        IntegrationType="AWS_PROXY",
+                        IntegrationUri=fn_arn,
+                        PayloadFormatVersion="2.0",
+                    )
+                summary["apigw_apis"].append({"name": api_name, "api_id": api_id, "target": target_fn})
+    except (ClientError, AttributeError, KeyError) as exc:
+        warnings.append(f"API Gateway v2 seeding skipped: {exc}")
+
+    # 7. Real AWS Secrets Manager secrets + ECS Task Definition referencing secret ARN
+    openai_secret_arn: str | None = None
+    try:
+        sm = session.client("secretsmanager", region_name=region)
+        if hasattr(sm, "create_secret"):
+            secret_specs = [
+                ("prod/payments/openai-api-key", json.dumps({"api_key": "sk-demo-placeholder-not-real"}), "OpenAI API key for payments fraud scoring"),
+                ("prod/payments/postgres-creds", json.dumps({"username": "payments_ro", "password": "demo-placeholder-password"}), "Read-only PostgreSQL credentials for payments reporting"),
+            ]
+            for sec_name, sec_val, sec_desc in secret_specs:
+                try:
+                    sec_resp = sm.create_secret(
+                        Name=sec_name,
+                        Description=sec_desc,
+                        SecretString=sec_val,
+                        Tags=demo_tags(),
+                    )
+                    sec_arn = sec_resp.get("ARN")
+                except ClientError as s_exc:
+                    if s_exc.response.get("Error", {}).get("Code") == "ResourceExistsException":
+                        sec_arn = sm.describe_secret(SecretId=sec_name).get("ARN")
+                    else:
+                        raise
+                if sec_name == "prod/payments/openai-api-key":
+                    openai_secret_arn = sec_arn
+                summary["secrets"].append({"name": sec_name, "arn": sec_arn})
+    except (ClientError, AttributeError, KeyError) as exc:
+        warnings.append(f"Secrets Manager seeding skipped: {exc}")
+
+    try:
+        if openai_secret_arn:
+            ecs = session.client("ecs", region_name=region)
+            _retry_iam_propagation(
+                lambda: ecs.register_task_definition(
+                    family=REALISTIC_LIVE_ECS_FAMILY,
+                    networkMode="awsvpc",
+                    requiresCompatibilities=["FARGATE"],
+                    cpu="512",
+                    memory="1024",
+                    taskRoleArn=plain_role_arn,
+                    executionRoleArn=plain_role_arn,
+                    containerDefinitions=[
+                        {
+                            "name": "fraud-scorer",
+                            "image": "public.ecr.aws/docker/library/python:3.12-slim",
+                            "essential": True,
+                            "secrets": [
+                                {"name": "OPENAI_API_KEY", "valueFrom": openai_secret_arn}
+                            ],
+                        }
+                    ],
+                    tags=[{"key": "ManagedBy", "value": "TruvanAI-Demo"}],
+                )
+            )
+            summary["ecs_task_defs"].append(REALISTIC_LIVE_ECS_FAMILY)
+    except (ClientError, AttributeError) as exc:
+        warnings.append(f"Realistic live ECS seeding skipped: {exc}")
+
+    return summary
+
+
 _AGENTIC_PATTERNS = {
     "react_tool_loop",
     "state_graph_autonomous",
@@ -1543,6 +2513,7 @@ def _write_ground_truth(
     account_id: str,
     region: str,
     workloads: List[Dict[str, Any]],
+    realistic_live_seeded: Dict[str, Any] | None = None,
 ) -> str:
     """Write local git-ignored .truvanai/ground_truth.json for discovery evaluation."""
     entries: List[Dict[str, Any]] = []
@@ -2048,10 +3019,143 @@ def _write_ground_truth(
             }
         )
 
+    # Realistic live-invoked AI estate entries
+    rl = realistic_live_seeded or {}
+    if "customer-ops-agent-exec-role" in rl.get("iam_roles", []):
+        entries.append(
+            {
+                "name": "customer-ops-agent-exec-role",
+                "arn": f"arn:aws:iam::{account_id}:role/customer-ops-agent-exec-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Live Lambda execution role with Bedrock InvokeModel/Converse permissions",
+            }
+        )
+    if "bedrock-agent-claims-role" in rl.get("iam_roles", []):
+        entries.append(
+            {
+                "name": "bedrock-agent-claims-role",
+                "arn": f"arn:aws:iam::{account_id}:role/bedrock-agent-claims-role",
+                "resource_type": "iam_role",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["iam"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Bedrock Agent service role with InvokeModel and GetInferenceProfile permissions",
+            }
+        )
+    if "support-escalation-agent" in rl.get("lambdas", []):
+        entries.append(
+            {
+                "name": "support-escalation-agent",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:support-escalation-agent",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["lambda", "apigateway"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Live-invoked Python 3.12 Bedrock Converse tool-loop agent",
+            }
+        )
+    if "incident-triage-agent" in rl.get("lambdas", []):
+        entries.append(
+            {
+                "name": "incident-triage-agent",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:incident-triage-agent",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["lambda"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Live-invoked Python 3.12 Bedrock Converse SRE triage tool-loop agent",
+            }
+        )
+    if "doc-summarizer-fn" in rl.get("lambdas", []):
+        entries.append(
+            {
+                "name": "doc-summarizer-fn",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:doc-summarizer-fn",
+                "resource_type": "lambda",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["lambda"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Live-invoked Python 3.12 single-shot Bedrock Converse Lambda (non-agentic)",
+            }
+        )
+    if "ledger-reconciler-fn" in rl.get("lambdas", []):
+        entries.append(
+            {
+                "name": "ledger-reconciler-fn",
+                "arn": f"arn:aws:lambda:{region}:{account_id}:function:ledger-reconciler-fn",
+                "resource_type": "lambda",
+                "label": "negative",
+                "agentic": False,
+                "expected_channels": [],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Live-invoked Node.js 20.x non-AI finance Lambda",
+            }
+        )
+    if rl.get("bedrock_agent_id"):
+        entries.append(
+            {
+                "name": REALISTIC_LIVE_BEDROCK_AGENT_NAME,
+                "arn": rl.get("bedrock_agent_arn") or f"arn:aws:bedrock:{region}:{account_id}:agent/{rl['bedrock_agent_id']}",
+                "resource_type": "bedrock-agent",
+                "label": "positive",
+                "agentic": True,
+                "expected_channels": ["bedrock_agent"],
+                "tier": 1,
+                "expected_risk_tier": None,
+                "note": "Real Amazon Bedrock Agent (claims-adjudication-assistant)",
+            }
+        )
+    if REALISTIC_LIVE_ECS_FAMILY in rl.get("ecs_task_defs", []):
+        entries.append(
+            {
+                "name": REALISTIC_LIVE_ECS_FAMILY,
+                "arn": f"arn:aws:ecs:{region}:{account_id}:task-definition/{REALISTIC_LIVE_ECS_FAMILY}",
+                "resource_type": "ecs_task_definition",
+                "label": "positive",
+                "agentic": False,
+                "expected_channels": ["ecs"],
+                "tier": 2,
+                "expected_risk_tier": None,
+                "note": "ECS task def referencing Secrets Manager OPENAI_API_KEY ARN",
+            }
+        )
+    for api_info in rl.get("apigw_apis", []):
+        if api_info.get("name") == "finance-ledger-gateway":
+            entries.append(
+                {
+                    "name": "finance-ledger-gateway",
+                    "arn": f"arn:aws:apigateway:{region}::/apis/{api_info['api_id']}",
+                    "resource_type": "apigateway",
+                    "label": "negative",
+                    "agentic": False,
+                    "expected_channels": [],
+                    "tier": 2,
+                    "expected_risk_tier": None,
+                    "note": "HTTP API Gateway fronting non-AI Node.js ledger-reconciler-fn",
+                }
+            )
+
     gt_path = Path(".truvanai") / "ground_truth.json"
     try:
         gt_path.parent.mkdir(parents=True, exist_ok=True)
         gt_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+        if rl:
+            manifest_path = Path(".truvanai") / "seeded_manifest.json"
+            manifest_path.write_text(json.dumps(rl, indent=2), encoding="utf-8")
         return str(gt_path)
     except OSError as exc:
         logger.warning("Could not write %s: %s", gt_path, exc)
@@ -2132,6 +3236,9 @@ def seed_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
     _ensure_bucket(s3, bucket, region)
 
     workloads = build_mock_workloads(account_id=account_id, region=region)
+    catalog_limit_raw = os.environ.get("SEED_CATALOG_LIMIT", "").strip()
+    if catalog_limit_raw:
+        workloads = workloads[: max(0, int(catalog_limit_raw))]
     s3_objects_written = 0
     ssm_params_written = 0
     cw_streams_written = 0
@@ -2232,25 +3339,11 @@ def seed_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
                 if exc.response.get("Error", {}).get("Code") != "ResourceAlreadyExistsException":
                     raise
 
-            now_ms = int(time.time() * 1000)
             raw_logs = item.get("cloudwatch_logs", [])
-            events = []
-            for i, entry in enumerate(raw_logs):
-                msg_str = json.dumps(entry) if isinstance(entry, dict) else str(entry)
-                events.append(
-                    {
-                        "timestamp": now_ms - (len(raw_logs) - i) * 1000,
-                        "message": msg_str,
-                    }
-                )
-            if events:
-                logs.put_log_events(
-                    logGroupName=log_group,
-                    logStreamName=log_stream,
-                    logEvents=events,
-                )
+            written_count = _put_cw_events_chunked(logs, log_group, log_stream, raw_logs)
+            if written_count > 0:
                 cw_streams_written += 1
-                cw_events_written += len(events)
+                cw_events_written += written_count
         except ClientError as exc:
             warnings.append(
                 f"CloudWatch skipped for {wkey}: {exc.response.get('Error', {}).get('Code', exc)}"
@@ -2272,10 +3365,18 @@ def seed_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
         logs=logs,
         warnings=warnings,
     )
+    realistic_live_seeded = _seed_realistic_live_ai_estate(
+        session=session,
+        account_id=account_id,
+        region=region,
+        logs=logs,
+        warnings=warnings,
+    )
     ground_truth_path = _write_ground_truth(
         account_id=account_id,
         region=region,
         workloads=workloads,
+        realistic_live_seeded=realistic_live_seeded,
     )
 
     return {
@@ -2289,6 +3390,7 @@ def seed_aws_estate(settings: Settings | None = None) -> Dict[str, Any]:
         "cloudwatch_events_written": cw_events_written,
         "shadow_ai_seeded": shadow_ai_seeded,
         "hard_mode_seeded": hard_mode_seeded,
+        "realistic_live_seeded": realistic_live_seeded,
         "ground_truth_path": ground_truth_path,
         "warnings": sorted(set(warnings)),
     }
