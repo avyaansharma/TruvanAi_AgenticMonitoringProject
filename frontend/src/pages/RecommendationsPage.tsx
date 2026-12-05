@@ -40,6 +40,7 @@ interface RecommendationsPageProps {
   loading: boolean;
   databaseConnected: boolean;
   busyAction: string;
+  readOnly?: boolean;
   onInspectSystem: (system: RegistrySystem) => void;
   onRunCrawl: () => void;
 }
@@ -50,6 +51,7 @@ export function RecommendationsPage({
   loading,
   databaseConnected,
   busyAction,
+  readOnly = false,
   onInspectSystem,
   onRunCrawl,
 }: RecommendationsPageProps) {
@@ -129,7 +131,7 @@ export function RecommendationsPage({
           Run an AWS Discovery Crawl to analyze workload complexity and generate Gemini best-fit
           model cost-optimization recommendations.
         </p>
-        {databaseConnected && (
+        {databaseConnected && !readOnly && (
           <button
             type="button"
             disabled={Boolean(busyAction)}

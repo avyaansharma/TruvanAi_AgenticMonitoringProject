@@ -15,6 +15,7 @@ import type {
 const DEFAULT_API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
 
 export const AUTH_TOKEN_STORAGE_KEY = "truvanai-auth-token";
+export const VIEW_ONLY_STORAGE_KEY = "truvanai-view-only";
 
 export type AuthTokenProvider = () =>
   | string
@@ -65,6 +66,26 @@ export function setStoredAuthToken(token: string | null): void {
   }
 }
 
+export function getViewOnlyMode(): boolean {
+  try {
+    return sessionStorage.getItem(VIEW_ONLY_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function setViewOnlyMode(enabled: boolean): void {
+  try {
+    if (enabled) {
+      sessionStorage.setItem(VIEW_ONLY_STORAGE_KEY, "1");
+    } else {
+      sessionStorage.removeItem(VIEW_ONLY_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments
+  }
+}
+
 let authTokenProvider: AuthTokenProvider = getStoredAuthToken;
 
 export function setAuthTokenProvider(fn: AuthTokenProvider | null): void {
@@ -101,6 +122,8 @@ async function buildHeaders(initHeaders?: HeadersInit): Promise<Headers> {
     const token = await authTokenProvider();
     if (token && token.trim()) {
       headers.set("Authorization", `Bearer ${token.trim()}`);
+    } else if (getViewOnlyMode() && !headers.has("X-TruvanAI-View-Only")) {
+      headers.set("X-TruvanAI-View-Only", "1");
     }
   }
   return headers;

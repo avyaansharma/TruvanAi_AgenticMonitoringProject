@@ -9,6 +9,7 @@ interface EventBridgeFeedProps {
   awsRegion: string;
   databaseConnected: boolean;
   busyAction: string;
+  readOnly?: boolean;
   onTriggerTestEvent: (preset: TestEventPreset) => void;
   onSelectTraceAgent?: (agentName: string) => void;
   compact?: boolean;
@@ -37,6 +38,7 @@ export function EventBridgeFeed({
   awsRegion,
   databaseConnected,
   busyAction,
+  readOnly = false,
   onTriggerTestEvent,
   onSelectTraceAgent,
   compact = false,
@@ -68,21 +70,24 @@ export function EventBridgeFeed({
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <select
             value={preset}
+            disabled={readOnly}
             onChange={(e) => setPreset(e.target.value as TestEventPreset)}
             aria-label="Select simulated EventBridge event type"
-            className="cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-background)] px-2.5 py-1.5 font-medium"
+            className="cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-background)] px-2.5 py-1.5 font-medium disabled:cursor-not-allowed disabled:opacity-50"
           >
             <option value="create_agent">Bedrock CreateAgent</option>
             <option value="put_parameter">SSM PutParameter Drift</option>
           </select>
           <button
             type="button"
-            disabled={!databaseConnected || Boolean(busyAction)}
+            disabled={readOnly || !databaseConnected || Boolean(busyAction)}
             onClick={() => onTriggerTestEvent(preset)}
             title={
-              !databaseConnected
-                ? "Connect PostgreSQL 19 first"
-                : "Send a realistic AWS EventBridge CloudTrail envelope to POST /api/events/aws-eventbridge"
+              readOnly
+                ? "Disabled in View-Only mode — sign in with a Bearer JWT token to trigger events"
+                : !databaseConnected
+                  ? "Connect PostgreSQL 19 first"
+                  : "Send a realistic AWS EventBridge CloudTrail envelope to POST /api/events/aws-eventbridge"
             }
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--color-primary)] px-3 py-1.5 font-semibold text-[var(--color-on-primary)] transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50"
           >

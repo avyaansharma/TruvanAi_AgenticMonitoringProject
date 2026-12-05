@@ -16,6 +16,7 @@ class HealthResponse(BaseModel):
     aws_credentials_configured: bool
     gemini_configured: bool
     gemini_model: str
+    public_view_enabled: bool = False
 
 
 class RegistrySummary(BaseModel):

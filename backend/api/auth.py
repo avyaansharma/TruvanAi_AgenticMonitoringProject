@@ -178,6 +178,11 @@ def authenticate_request(
     x_token = request.headers.get("x-truvanai-token", "").strip()
     auth_header = request.headers.get("authorization", "").strip()
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    view_only_requested = request.headers.get("x-truvanai-view-only", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
     def _matches_action_token() -> bool:
         if not action_token:
@@ -187,6 +192,15 @@ def authenticate_request(
         if bearer and hmac.compare_digest(bearer, action_token):
             return True
         return False
+
+    def _allow_public_view() -> bool:
+        return (
+            bool(cfg.truvanai_allow_public_view)
+            and not is_action_route
+            and view_only_requested
+            and not bearer
+            and not x_token
+        )
 
     if not cfg.is_production:
         if not has_jwt and not action_token:
@@ -202,11 +216,15 @@ def authenticate_request(
             return AuthPrincipal(subject="action-token", role="admin", auth_method="static_token")
         if bearer:
             return decode_jwt_token(bearer, cfg)
+        if _allow_public_view():
+            return AuthPrincipal(subject="public-viewer", role="viewer", auth_method="public_view")
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     # Production mode: fail closed on all protected routes
     if _matches_action_token():
         return AuthPrincipal(subject="action-token", role="admin", auth_method="static_token")
+    if _allow_public_view():
+        return AuthPrincipal(subject="public-viewer", role="viewer", auth_method="public_view")
     if has_jwt:
         if not bearer:
             raise HTTPException(status_code=401, detail="Unauthorized")

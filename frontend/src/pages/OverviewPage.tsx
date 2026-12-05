@@ -58,6 +58,7 @@ interface OverviewPageProps {
   loading: boolean;
   databaseConnected: boolean;
   busyAction: string;
+  readOnly?: boolean;
   onSelectTraceAgent: (agentName: string) => void;
   onNavigateTab: (tab: TabId) => void;
   onNavigateRegistryWithFilter: (preset: Omit<RegistryFilterPreset, "token">) => void;
@@ -82,6 +83,7 @@ export function OverviewPage({
   loading,
   databaseConnected,
   busyAction,
+  readOnly = false,
   onSelectTraceAgent,
   onNavigateTab,
   onNavigateRegistryWithFilter,
@@ -186,7 +188,7 @@ export function OverviewPage({
             ? "PostgreSQL 19 is online. Seed the AWS AI estate and run the Discovery Crawler Agent to populate your ISO/IEC 42001 registry, OpenTelemetry behavioral traces, and Gemini model-fit recommendations."
             : "Connect PostgreSQL 19 via DATABASE_URL in .env, then run the AWS Discovery Crawl and OTel Observability sync to populate this executive view."}
         </p>
-        {databaseConnected && (
+        {databaseConnected && !readOnly && (
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
             <button
               type="button"
@@ -838,6 +840,7 @@ export function OverviewPage({
         awsRegion={awsRegion}
         databaseConnected={databaseConnected}
         busyAction={busyAction}
+        readOnly={readOnly}
         onTriggerTestEvent={onTriggerTestEvent}
         onSelectTraceAgent={onSelectTraceAgent}
         compact

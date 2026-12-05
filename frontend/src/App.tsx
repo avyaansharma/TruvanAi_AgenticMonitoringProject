@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Database,
+  Eye,
   KeyRound,
   LayoutDashboard,
   Moon,
@@ -15,7 +16,14 @@ import {
   X,
 } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api, getStoredAuthToken, setStoredAuthToken } from "./api";
+import {
+  ApiError,
+  api,
+  getStoredAuthToken,
+  getViewOnlyMode,
+  setStoredAuthToken,
+  setViewOnlyMode,
+} from "./api";
 import { DashboardSkeleton } from "./components/ChartHelpers";
 import type { TestEventPreset } from "./components/EventBridgeFeed";
 import { RegistryDrawer } from "./components/RegistryDrawer";
@@ -164,6 +172,9 @@ export function App() {
   const [banner, setBanner] = useState<BannerState | null>(null);
   const [authError, setAuthError] = useState<AuthErrorState | null>(null);
   const [tokenInput, setTokenInput] = useState<string>(() => getStoredAuthToken() ?? "");
+  const [viewOnly, setViewOnly] = useState<boolean>(
+    () => getViewOnlyMode() && !getStoredAuthToken()
+  );
   const actionAbortRef = useRef<AbortController | null>(null);
 
   const handleApiAuthError = useCallback((err: unknown): boolean => {
@@ -315,7 +326,30 @@ export function App() {
     []
   );
 
+  const handleEnterViewOnly = useCallback(() => {
+    setTokenInput("");
+    setStoredAuthToken(null);
+    setViewOnlyMode(true);
+    setViewOnly(true);
+    setAuthError(null);
+    setBanner(null);
+    void loadAll();
+  }, [loadAll]);
+
+  const handleExitViewOnlyToSignIn = useCallback(() => {
+    setViewOnlyMode(false);
+    setViewOnly(false);
+    setAuthError({
+      status: 401,
+      message:
+        "Enter a Bearer JWT token for full operator/admin access, or continue in View Only mode.",
+    });
+  }, []);
+
   async function handleAction(kind: "seed" | "crawl" | "force_crawl" | "observe") {
+    if (viewOnly) {
+      return;
+    }
     actionAbortRef.current?.abort();
     const controller = new AbortController();
     actionAbortRef.current = controller;
@@ -431,6 +465,9 @@ export function App() {
   }
 
   async function handleTriggerTestEvent(preset: TestEventPreset) {
+    if (viewOnly) {
+      return;
+    }
     setBusyAction("eventbridge");
     setBanner(null);
     try {
@@ -461,6 +498,9 @@ export function App() {
 
   const handleAttestSystem = useCallback(
     async (systemId: string, payload: AttestationPayload) => {
+      if (viewOnly) {
+        return;
+      }
       try {
         const updated = await api.attestSystem(systemId, payload);
         setBanner({
@@ -475,7 +515,7 @@ export function App() {
         throw err;
       }
     },
-    [handleApiAuthError, refreshTargets]
+    [handleApiAuthError, refreshTargets, viewOnly]
   );
 
   const handleSelectTraceAgent = useCallback(
@@ -720,9 +760,33 @@ export function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {viewOnly && (
+                <>
+                  <span
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-sky-900 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200"
+                    title="Read-only access: explore the latest audit results. Seeding, crawling, syncing, and attestation are disabled."
+                  >
+                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                    View Only
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleExitViewOnlyToSignIn}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-card)] px-2.5 py-1.5 text-xs font-semibold text-[var(--color-heading)] transition-colors hover:bg-[var(--color-muted)]"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                    Sign In
+                  </button>
+                </>
+              )}
               <button
                 type="button"
-                disabled={Boolean(busyAction)}
+                disabled={viewOnly || Boolean(busyAction)}
+                title={
+                  viewOnly
+                    ? "Disabled in View-Only mode — sign in with a Bearer JWT token to run actions"
+                    : "Seed the sandbox AWS AI estate"
+                }
                 onClick={() => void handleAction("seed")}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-card)] px-3 py-1.5 text-xs font-semibold transition-colors hover:bg-[var(--color-muted)] disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -732,11 +796,13 @@ export function App() {
 
               <button
                 type="button"
-                disabled={Boolean(busyAction) || (health !== null && !dbConnected)}
+                disabled={viewOnly || Boolean(busyAction) || (health !== null && !dbConnected)}
                 title={
-                  health !== null && !dbConnected
-                    ? "Connect PostgreSQL 19 via DATABASE_URL first"
-                    : "Fast incremental AWS crawl using SHA-256 evidence_hash cache (skips unchanged workloads)"
+                  viewOnly
+                    ? "Disabled in View-Only mode — sign in with a Bearer JWT token to run actions"
+                    : health !== null && !dbConnected
+                      ? "Connect PostgreSQL 19 via DATABASE_URL first"
+                      : "Fast incremental AWS crawl using SHA-256 evidence_hash cache (skips unchanged workloads)"
                 }
                 onClick={() => void handleAction("crawl")}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--color-primary)] px-3 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50"
@@ -750,8 +816,12 @@ export function App() {
 
               <button
                 type="button"
-                disabled={Boolean(busyAction) || (health !== null && !dbConnected)}
-                title="Bypass SHA-256 evidence cache and force full micro-batched Gemini reclassification"
+                disabled={viewOnly || Boolean(busyAction) || (health !== null && !dbConnected)}
+                title={
+                  viewOnly
+                    ? "Disabled in View-Only mode — sign in with a Bearer JWT token to run actions"
+                    : "Bypass SHA-256 evidence cache and force full micro-batched Gemini reclassification"
+                }
                 onClick={() => void handleAction("force_crawl")}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-card)] px-2.5 py-1.5 text-xs font-semibold text-[var(--color-heading)] transition-colors hover:bg-[var(--color-muted)] disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -764,11 +834,13 @@ export function App() {
 
               <button
                 type="button"
-                disabled={Boolean(busyAction) || (health !== null && !dbConnected)}
+                disabled={viewOnly || Boolean(busyAction) || (health !== null && !dbConnected)}
                 title={
-                  health !== null && !dbConnected
-                    ? "Connect PostgreSQL 19 via DATABASE_URL first"
-                    : "Ingest OpenTelemetry GenAI traces and flag behavioral anomalies"
+                  viewOnly
+                    ? "Disabled in View-Only mode — sign in with a Bearer JWT token to run actions"
+                    : health !== null && !dbConnected
+                      ? "Connect PostgreSQL 19 via DATABASE_URL first"
+                      : "Ingest OpenTelemetry GenAI traces and flag behavioral anomalies"
                 }
                 onClick={() => void handleAction("observe")}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--color-accent)] px-3 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50"
@@ -813,6 +885,8 @@ export function App() {
                 className="mt-3 flex flex-wrap items-end gap-2"
                 onSubmit={(e) => {
                   e.preventDefault();
+                  setViewOnlyMode(false);
+                  setViewOnly(false);
                   setStoredAuthToken(tokenInput);
                   setAuthError(null);
                   setBanner(null);
@@ -849,6 +923,22 @@ export function App() {
                   </button>
                 )}
               </form>
+              {authError.status === 401 && health?.public_view_enabled && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-amber-300/70 pt-3 dark:border-amber-800/70">
+                  <p className="text-[11px] opacity-90">
+                    Or explore the latest audit results without signing in. Seeding, crawling, OTel
+                    sync, and attestation are disabled in View-Only mode.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleEnterViewOnly}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-400 bg-[var(--color-card)] px-3 py-1.5 text-xs font-semibold text-[var(--color-heading)] transition-colors hover:bg-[var(--color-muted)] dark:border-amber-700"
+                  >
+                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                    View Only
+                  </button>
+                </div>
+              )}
             </section>
           )}
 
@@ -927,6 +1017,7 @@ export function App() {
                 loading={loading}
                 databaseConnected={dbConnected}
                 busyAction={busyAction}
+                readOnly={viewOnly}
                 onSelectTraceAgent={handleSelectTraceAgent}
                 onNavigateTab={navigateTab}
                 onNavigateRegistryWithFilter={handleNavigateRegistryWithFilter}
@@ -941,6 +1032,7 @@ export function App() {
                 loading={loading}
                 databaseConnected={dbConnected}
                 busyAction={busyAction}
+                readOnly={viewOnly}
                 filterPreset={registryFilterPreset}
                 onInspectSystem={(s) => setInspectedSystemId(s.system_id)}
                 onRunCrawl={() => void handleAction("crawl")}
@@ -955,6 +1047,7 @@ export function App() {
                 loading={loading}
                 databaseConnected={dbConnected}
                 busyAction={busyAction}
+                readOnly={viewOnly}
                 initialAgentFilter={traceAgentFilter}
                 onRunObserve={() => void handleAction("observe")}
                 onTriggerTestEvent={(preset) => void handleTriggerTestEvent(preset)}
@@ -967,6 +1060,7 @@ export function App() {
                 loading={loading}
                 databaseConnected={dbConnected}
                 busyAction={busyAction}
+                readOnly={viewOnly}
                 onInspectSystem={(s) => setInspectedSystemId(s.system_id)}
                 onRunCrawl={() => void handleAction("crawl")}
               />
@@ -978,6 +1072,7 @@ export function App() {
       {/* Global ISO/IEC 42001 Registry Detail Drawer */}
       <RegistryDrawer
         system={inspectedSystem}
+        readOnly={viewOnly}
         onClose={() => setInspectedSystemId(null)}
         onViewTraces={handleSelectTraceAgent}
         onAttestSystem={handleAttestSystem}

@@ -392,6 +392,7 @@ resource "aws_ecs_task_definition" "api" {
         { name = "TRUVANAI_AUTO_MIGRATE", value = "false" },
         { name = "TRUVANAI_ENABLE_DOCS", value = "false" },
         { name = "TRUVANAI_ALLOW_SEED", value = "false" },
+        { name = "TRUVANAI_ALLOW_PUBLIC_VIEW", value = tostring(var.allow_public_view) },
         { name = "TRUVANAI_DB_SSLMODE", value = "require" },
         { name = "AWS_REGION", value = var.aws_region },
         { name = "TRUVANAI_S3_BUCKET", value = local.s3_bucket },

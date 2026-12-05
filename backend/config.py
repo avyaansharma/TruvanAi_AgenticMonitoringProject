@@ -74,6 +74,7 @@ class Settings(BaseSettings):
     truvanai_eventbridge_secret: str = Field(default="")
     truvanai_webhook_secret: str = Field(default="")
     truvanai_allow_seed: bool | None = Field(default=None)
+    truvanai_allow_public_view: bool = Field(default=False)
     truvanai_cors_origins: str = Field(default="")
     truvanai_cors_origin_regex: str = Field(default="")
     truvanai_eventbridge_target_arn: str = Field(default="")

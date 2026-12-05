@@ -339,3 +339,97 @@ def test_wsb_production_cors_excludes_localhost_and_allows_regex(db_session_fact
         resp_preview.headers.get("access-control-allow-origin")
         == "https://truvanai-pr-42.vercel.app"
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. Opt-In Public View-Only Mode (TRUVANAI_ALLOW_PUBLIC_VIEW)
+# ---------------------------------------------------------------------------
+
+
+def test_wsb_public_view_only_disabled_by_default(db_session_factory):
+    """By default in production, X-TruvanAI-View-Only is ignored and reads still return 401."""
+    cfg = _prod_settings()
+    app = create_app(session_factory_override=db_session_factory, settings_override=cfg)
+    client = TestClient(app)
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["public_view_enabled"] is False
+
+    assert client.get("/api/overview", headers={"X-TruvanAI-View-Only": "1"}).status_code == 401
+    assert client.get("/api/registry", headers={"X-TruvanAI-View-Only": "1"}).status_code == 401
+
+
+def test_wsb_public_view_only_allows_reads_but_blocks_all_actions(db_session_factory):
+    """When TRUVANAI_ALLOW_PUBLIC_VIEW=true, X-TruvanAI-View-Only grants read-only access only."""
+    cfg = _prod_settings(
+        truvanai_allow_public_view=True,
+        truvanai_allow_seed=True,
+        truvanai_cors_origins="https://app.truvanai.com",
+    )
+    app = create_app(session_factory_override=db_session_factory, settings_override=cfg)
+    client = TestClient(app)
+
+    # /api/health advertises public_view_enabled=True
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["public_view_enabled"] is True
+
+    # Without X-TruvanAI-View-Only header, reads still return 401 so UI presents Sign-In / View Only choice
+    assert client.get("/api/overview").status_code == 401
+    assert client.get("/api/registry").status_code == 401
+
+    # With X-TruvanAI-View-Only: 1, all read endpoints succeed
+    vo_hdrs = {"X-TruvanAI-View-Only": "1"}
+    assert client.get("/api/overview", headers=vo_hdrs).status_code == 200
+    assert client.get("/api/registry", headers=vo_hdrs).status_code == 200
+    assert client.get("/api/telemetry/traces", headers=vo_hdrs).status_code == 200
+    assert client.get("/api/telemetry/metrics", headers=vo_hdrs).status_code == 200
+    assert client.get("/api/recommendations", headers=vo_hdrs).status_code == 200
+    assert client.get("/api/events/recent", headers=vo_hdrs).status_code == 200
+    assert client.get("/api/detection-quality", headers=vo_hdrs).status_code == 200
+
+    # All mutating / action endpoints remain blocked (401) even with X-TruvanAI-View-Only: 1
+    assert client.post("/api/actions/seed-aws", headers=vo_hdrs).status_code == 401
+    assert client.post("/api/actions/crawl", headers=vo_hdrs).status_code == 401
+    assert client.post("/api/actions/observe", headers=vo_hdrs).status_code == 401
+    assert (
+        client.post(
+            "/api/registry/sys-1/attest",
+            headers=vo_hdrs,
+            json={"risk_tier_confirmed": "low"},
+        ).status_code
+        == 401
+    )
+    assert client.get("/api/jobs/job-123", headers=vo_hdrs).status_code == 401
+    assert (
+        client.post(
+            "/api/events/aws-eventbridge",
+            headers=vo_hdrs,
+            json={"source": "aws.bedrock", "detail": {}},
+        ).status_code
+        == 401
+    )
+
+    # Invalid Bearer token + X-TruvanAI-View-Only still fails closed with 401
+    assert (
+        client.get(
+            "/api/overview",
+            headers={"Authorization": "Bearer bad-token", "X-TruvanAI-View-Only": "1"},
+        ).status_code
+        == 401
+    )
+
+    # CORS preflight permits X-TruvanAI-View-Only header
+    preflight = client.options(
+        "/api/overview",
+        headers={
+            "Origin": "https://app.truvanai.com",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "X-TruvanAI-View-Only",
+        },
+    )
+    assert preflight.status_code == 200
+    assert "x-truvanai-view-only" in (
+        preflight.headers.get("access-control-allow-headers") or ""
+    ).lower()

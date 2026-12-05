@@ -224,6 +224,7 @@ export interface HealthResponse {
   aws_credentials_configured: boolean;
   gemini_configured: boolean;
   gemini_model: string;
+  public_view_enabled?: boolean;
 }
 
 export interface OverviewScope {

@@ -19,6 +19,7 @@ interface RegistryPageProps {
   loading: boolean;
   databaseConnected: boolean;
   busyAction: string;
+  readOnly?: boolean;
   filterPreset?: RegistryFilterPreset | null;
   onInspectSystem: (system: RegistrySystem) => void;
   onRunCrawl: () => void;
@@ -50,6 +51,7 @@ export function RegistryPage({
   loading,
   databaseConnected,
   busyAction,
+  readOnly = false,
   filterPreset,
   onInspectSystem,
   onRunCrawl,
@@ -359,7 +361,7 @@ export function RegistryPage({
           Run the AWS Discovery Crawler Agent to catalog your company&apos;s agents and non-agent AI
           systems with ISO 42001 Annex A compliance scoring.
         </p>
-        {databaseConnected && (
+        {databaseConnected && !readOnly && (
           <button
             type="button"
             disabled={Boolean(busyAction)}

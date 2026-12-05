@@ -173,6 +173,12 @@ variable "enable_cloudfront_https" {
   default     = true
 }
 
+variable "allow_public_view" {
+  description = "Whether to allow unauthenticated View-Only read access via the X-TruvanAI-View-Only header (all mutating/action endpoints remain protected)."
+  type        = bool
+  default     = true
+}
+
 variable "s3_estate_bucket_name" {
   description = "Optional S3 bucket name containing AI workload manifests and OTel traces."
   type        = string

@@ -40,6 +40,7 @@ import {
 
 interface RegistryDrawerProps {
   system: RegistrySystem | null;
+  readOnly?: boolean;
   onClose: () => void;
   onViewTraces?: (agentOrWorkloadKey: string) => void;
   onAttestSystem?: (systemId: string, payload: AttestationPayload) => Promise<void>;
@@ -84,6 +85,7 @@ function computeReconciledTelemetryCost(spans: TelemetrySpan[]): number {
 
 export function RegistryDrawer({
   system,
+  readOnly = false,
   onClose,
   onViewTraces,
   onAttestSystem,
@@ -538,7 +540,13 @@ export function RegistryDrawer({
               )}
             </div>
 
-            {onAttestSystem && (
+            {readOnly ? (
+              <p className="mt-2.5 text-[11px] text-[var(--color-muted-foreground)]">
+                View-Only mode is active. Sign in with an operator Bearer JWT token to submit or
+                update human compliance attestations.
+              </p>
+            ) : (
+              onAttestSystem && (
               <form
                 className="mt-2.5 space-y-2.5"
                 onSubmit={async (e) => {
@@ -634,6 +642,7 @@ export function RegistryDrawer({
                   </button>
                 </div>
               </form>
+              )
             )}
           </section>
 

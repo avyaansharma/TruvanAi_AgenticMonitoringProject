@@ -328,6 +328,7 @@ def create_app(
             "Authorization",
             "X-TruvanAI-Token",
             "X-TruvanAI-EventBridge-Secret",
+            "X-TruvanAI-View-Only",
         ],
     )
 
@@ -389,6 +390,7 @@ def create_app(
             aws_credentials_configured=has_aws_credentials(cfg),
             gemini_configured=bool(cfg.gemini_api_key.strip()),
             gemini_model=cfg.gemini_model,
+            public_view_enabled=bool(cfg.truvanai_allow_public_view),
         )
         return JSONResponse(status_code=200 if db_ok else 503, content=payload.model_dump())
 

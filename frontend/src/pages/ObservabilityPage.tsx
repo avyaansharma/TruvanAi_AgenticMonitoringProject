@@ -43,6 +43,7 @@ interface ObservabilityPageProps {
   loading: boolean;
   databaseConnected: boolean;
   busyAction: string;
+  readOnly?: boolean;
   initialAgentFilter?: string;
   onRunObserve: () => void;
   onTriggerTestEvent: (preset: TestEventPreset) => void;
@@ -58,6 +59,7 @@ export function ObservabilityPage({
   loading,
   databaseConnected,
   busyAction,
+  readOnly = false,
   initialAgentFilter = "",
   onRunObserve,
   onTriggerTestEvent,
@@ -204,7 +206,7 @@ export function ObservabilityPage({
             Run the Observability Sync agent to ingest GenAI OpenTelemetry spans, detect tool-retry
             loops, surface guardrail interventions, and compute per-agent token costs.
           </p>
-          {databaseConnected && (
+          {databaseConnected && !readOnly && (
             <button
               type="button"
               disabled={Boolean(busyAction)}
@@ -221,6 +223,7 @@ export function ObservabilityPage({
           awsRegion={awsRegion}
           databaseConnected={databaseConnected}
           busyAction={busyAction}
+          readOnly={readOnly}
           onTriggerTestEvent={onTriggerTestEvent}
         />
       </div>
@@ -977,6 +980,7 @@ export function ObservabilityPage({
         awsRegion={awsRegion}
         databaseConnected={databaseConnected}
         busyAction={busyAction}
+        readOnly={readOnly}
         onTriggerTestEvent={onTriggerTestEvent}
         onSelectTraceAgent={(name) => setAgentFilter(name)}
       />
